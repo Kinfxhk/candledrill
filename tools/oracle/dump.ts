@@ -51,6 +51,7 @@ function randomSettings(tick: number): SessionSettings {
     slippageTicks: int(0, 2),
     startingBalance: 50_000,
     dailyLossLimit: pick([null, 400, 1500]),
+    dailyLossBasis: pick(['close', 'intraday'] as const),
     trailingDrawdown: pick([null, 2500]),
     trailingDrawdownMode: pick(['close', 'eod', 'intraday', 'static'] as const),
     profitTarget: pick([null, 3000]),

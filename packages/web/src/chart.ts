@@ -320,7 +320,8 @@ export class PriceChart {
     orderId: number;
     startPrice: number;
     priceLine: IPriceLine;
-    handle: SVGRectElement;
+    handle: SVGRectElement | null;
+    label: SVGTextElement | null;
   } | null = null;
   private barContextTimer: ReturnType<typeof setTimeout> | undefined;
   private barHoldStart: { x: number; y: number } | null = null;
@@ -1208,6 +1209,14 @@ export class PriceChart {
     // Cover the chart while dragging so it never sees the moves (no panning, no stuck state).
     this.overlay.classList.add('dragging');
     let moved = false;
+    let settled = false;
+    const capTarget = ev.currentTarget instanceof Element ? ev.currentTarget : this.overlay;
+    const detach = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      capTarget.removeEventListener('lostpointercapture', up);
+    };
     const move = (e: PointerEvent) => {
       const t = this.timeAt(e.clientX - rect.left);
       const p = this.priceAt(e.clientY - rect.top, e.clientX - rect.left);
@@ -1226,8 +1235,9 @@ export class PriceChart {
       this.renderOverlay();
     };
     const up = () => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
+      if (settled) return;
+      settled = true;
+      detach();
       this.overlay.classList.remove('dragging');
       const done = this.drawings.find((x) => x.id === this.drag?.id);
       this.drag = null;
@@ -1240,6 +1250,13 @@ export class PriceChart {
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+    capTarget.addEventListener('lostpointercapture', up);
+    try {
+      capTarget.setPointerCapture(ev.pointerId);
+    } catch {
+      /* capture is best-effort; pointercancel still clears the drag */
+    }
     this.overlaySig = '';
     this.renderOverlay();
   }
@@ -1253,10 +1270,23 @@ export class PriceChart {
     const spec = this.orderLineSpecs.find((l) => l.orderId === orderId);
     if (!spec) return;
     const startPrice = spec.price;
-    const handle = this.overlay.querySelector(`rect[data-order-id="${orderId}"]`) as SVGRectElement;
-    this.orderDrag = { orderId, startPrice, priceLine, handle };
+    const handle = this.overlay.querySelector(
+      `rect[data-order-id="${orderId}"]`,
+    ) as SVGRectElement | null;
+    const label = this.overlay.querySelector(
+      `g[data-order-id="${orderId}"] text`,
+    ) as SVGTextElement | null;
+    this.orderDrag = { orderId, startPrice, priceLine, handle, label };
     this.overlay.classList.add('dragging');
     let moved = false;
+    let settled = false;
+    const capTarget = ev.currentTarget instanceof Element ? ev.currentTarget : handle;
+    const detach = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', cancel);
+      capTarget?.removeEventListener('lostpointercapture', cancel);
+    };
     const move = (e: PointerEvent) => {
       const rect = this.overlay.getBoundingClientRect();
       const p = this.priceAt(e.clientY - rect.top);
@@ -1265,17 +1295,37 @@ export class PriceChart {
       moved = true;
       spec.price = p;
       drag.priceLine.applyOptions({ price: p });
+      const y = this.yOf(p);
+      if (y === null) return;
       if (drag.handle) {
-        const y = this.yOf(p);
-        if (y !== null) {
-          const height = Number(drag.handle.getAttribute('height') ?? 10);
-          drag.handle.setAttribute('y', String(y - height / 2));
+        const height = Number(drag.handle.getAttribute('height') ?? 10);
+        drag.handle.setAttribute('y', String(y - height / 2));
+      }
+      if (drag.label) {
+        drag.label.setAttribute('y', String(y));
+        if (spec.role === 'stop-loss' || spec.role === 'take-profit') {
+          drag.label.textContent = bracketMarkerLabel(spec.role, p, spec.reference ?? p, this.tick);
         }
       }
     };
+    const cancel = () => {
+      if (settled) return;
+      settled = true;
+      detach();
+      this.overlay.classList.remove('dragging');
+      const drag = this.orderDrag;
+      this.orderDrag = null;
+      if (drag) {
+        drag.priceLine.applyOptions({ price: drag.startPrice });
+        spec.price = drag.startPrice;
+      }
+      this.overlaySig = '';
+      this.renderOverlay();
+    };
     const up = async () => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
+      if (settled) return;
+      settled = true;
+      detach();
       this.overlay.classList.remove('dragging');
       const drag = this.orderDrag;
       this.orderDrag = null;
@@ -1296,6 +1346,13 @@ export class PriceChart {
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', cancel);
+    capTarget?.addEventListener('lostpointercapture', cancel);
+    try {
+      capTarget?.setPointerCapture(ev.pointerId);
+    } catch {
+      /* capture is best-effort; pointercancel still clears the drag */
+    }
   }
 
   private dragged(

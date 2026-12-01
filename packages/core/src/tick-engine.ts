@@ -18,7 +18,7 @@ import {
   forceClose,
   modifyOrder,
   placeOrder,
-  roundToTick,
+  clampFillPrice,
   type CostModel,
   type Order,
   type OrderChange,
@@ -67,6 +67,7 @@ export function createTickSim(
     maxDrawdownPct: 0,
     dayKey: dayKeyOf(time, settings),
     dayStartEquity: settings.startingBalance,
+    dayWorstEquity: settings.startingBalance,
     tickCursor: 0,
   };
 }
@@ -132,20 +133,32 @@ function makeChild(
 
 function adverse(side: Side, price: number, costs: CostModel): number {
   const slip = costs.slippageTicks * costs.tickSize;
-  return roundToTick(side === 'buy' ? price + slip : price - slip, costs.tickSize);
+  return clampFillPrice(side === 'buy' ? price + slip : price - slip, costs.tickSize);
 }
 
-/** Fill price if `order` triggers at `tickPrice`, otherwise null. Stops fill at the stop, not the tick. */
+function worse(side: Side, a: number, b: number): number {
+  return side === 'buy' ? Math.max(a, b) : Math.min(a, b);
+}
+
+function better(side: Side, a: number, b: number): number {
+  return side === 'buy' ? Math.min(a, b) : Math.max(a, b);
+}
+
+/** Fill price if `order` triggers at `tickPrice`, otherwise null. */
 export function tickFillPrice(order: Order, tickPrice: number, costs: CostModel): number | null {
   if (order.type === 'market') return adverse(order.side, tickPrice, costs);
   const level = order.price;
   if (level === null) return null;
   if (order.type === 'limit') {
-    if (order.side === 'buy') return tickPrice <= level ? level : null;
-    return tickPrice >= level ? level : null;
+    // Marketable limit: price improvement is the better of the limit and the tick.
+    if (order.side === 'buy') return tickPrice <= level ? better('buy', level, tickPrice) : null;
+    return tickPrice >= level ? better('sell', level, tickPrice) : null;
   }
-  if (order.side === 'buy') return tickPrice >= level ? adverse('buy', level, costs) : null;
-  return tickPrice <= level ? adverse('sell', level, costs) : null;
+  // Stop: a gap fills at the worse of the stop and the tick, then adverse slippage.
+  if (order.side === 'buy') {
+    return tickPrice >= level ? adverse('buy', worse('buy', level, tickPrice), costs) : null;
+  }
+  return tickPrice <= level ? adverse('sell', worse('sell', level, tickPrice), costs) : null;
 }
 
 function assertActive(state: TickSimState): void {
@@ -228,6 +241,18 @@ function executeFill(
       );
       trading = { ...trading, nextId: trading.nextId + 1, orders: [...trading.orders, tp] };
     }
+    if (
+      order.takeProfit !== null &&
+      (order.side === 'buy' ? price >= order.takeProfit : price <= order.takeProfit)
+    ) {
+      const liveTp = trading.orders.find(
+        (o) => o.status === 'working' && o.parentId === order.id && o.role === 'take-profit',
+      );
+      if (liveTp) {
+        // The fill is already through the target. Close now so it does not rest inverted.
+        return executeFill({ ...state, trading }, costs, liveTp, price, time, childPlacedIndex);
+      }
+    }
   }
   return { ...state, trading };
 }
@@ -300,6 +325,10 @@ function afterMark(
 ): TickSimState {
   let next: TickSimState = { ...s, trading: { ...s.trading, lastClose: tick.price } };
   next = markEquity(settings, next);
+  if ((settings.dailyLossBasis ?? 'close') === 'intraday') {
+    const worst = Math.min(next.dayWorstEquity, equityAtPrice(settings, next, tick.price));
+    if (worst !== next.dayWorstEquity) next = { ...next, dayWorstEquity: worst };
+  }
   if (settings.trailingDrawdownMode === 'intraday') {
     const fav = equityAtPrice(settings, next, tick.price);
     if (fav > next.intradayPeak) next = { ...next, intradayPeak: fav };
@@ -318,7 +347,7 @@ function triggeredNow(req: OrderRequest, tickPrice: number): boolean {
 /** A last close on the resting side of a limit, so placeOrder accepts an order we will fill now. */
 function scratchClose(req: OrderRequest, tickPrice: number, tickSize: number): number {
   if (req.type === 'limit' && req.price != null) {
-    return req.side === 'buy' ? req.price + tickSize : req.price / 2;
+    return req.side === 'buy' ? req.price + tickSize : req.price - tickSize;
   }
   return tickPrice;
 }
@@ -419,6 +448,7 @@ export function stepTick(
       ...s,
       dayKey: key,
       dayStartEquity: prev,
+      dayWorstEquity: prev,
       eodPeak: Math.max(s.eodPeak, prev),
     };
   }

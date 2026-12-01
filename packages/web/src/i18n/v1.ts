@@ -56,6 +56,8 @@ export const v1En = {
   'v1.checkpointRestore': 'Go back to this point',
   'v1.checkpointNone': 'No save points yet. Press Save point to keep the current moment.',
   'v1.checkpointDelete': 'Delete',
+  'v1.checkpointLive':
+    'Save points are off during live sim. Switch back to replay first — sim orders are not the replay book.',
   'v1.more': 'More',
   'v1.panel': 'Panel',
   'v1.trade': 'Trade',
@@ -213,6 +215,7 @@ export const v1ZhHant: Record<V1Key, string> = {
   'v1.checkpointRestore': '回到這一刻',
   'v1.checkpointNone': '暫未有存檔點。按「存檔點」保存目前這一刻。',
   'v1.checkpointDelete': '刪除',
+  'v1.checkpointLive': '即時模擬中不能存檔。請先回到重播——模擬掛單不是重播帳簿。',
   'v1.more': '更多',
   'v1.panel': '面板',
   'v1.trade': '交易',
@@ -366,6 +369,7 @@ export const v1ZhHans: Record<V1Key, string> = {
   'v1.checkpointRestore': '回到这一刻',
   'v1.checkpointNone': '暂无存档点。按“存档点”保存当前这一刻。',
   'v1.checkpointDelete': '删除',
+  'v1.checkpointLive': '即时模拟中不能存档。请先回到重播——模拟挂单不是重播账本。',
   'v1.more': '更多',
   'v1.panel': '面板',
   'v1.trade': '交易',
@@ -519,6 +523,8 @@ export const v1Ja: Record<V1Key, string> = {
   'v1.checkpointRestore': 'この時点に戻る',
   'v1.checkpointNone': 'セーブポイントはまだありません。「セーブ」で今の時点を保存します。',
   'v1.checkpointDelete': '削除',
+  'v1.checkpointLive':
+    'ライブ模擬中はセーブできません。先にリプレイに戻ってください。模擬の注文はリプレイの台帳ではありません。',
   'v1.more': 'その他',
   'v1.panel': 'パネル',
   'v1.trade': '取引',
@@ -674,6 +680,8 @@ export const v1Ko: Record<V1Key, string> = {
   'v1.checkpointRestore': '이 시점으로 돌아가기',
   'v1.checkpointNone': '저장 지점이 없습니다. "저장 지점"을 눌러 현재 시점을 저장하세요.',
   'v1.checkpointDelete': '삭제',
+  'v1.checkpointLive':
+    '라이브 시뮬 중에는 저장할 수 없습니다. 먼저 리플레이로 돌아가세요. 시뮬 주문은 리플레이 장부가 아닙니다.',
   'v1.more': '더 보기',
   'v1.panel': '패널',
   'v1.trade': '거래',

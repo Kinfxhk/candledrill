@@ -482,5 +482,5 @@ export const zhHans: Record<MessageKey, string> = {
   'sim.ended': '即时模拟已到数据结尾。',
   'sim.toggle': '重播或合成即时模拟',
   shortcuts:
-    '快捷键：空格键 播放／暂停 · → 下一根 · ↓ 上一根 · Shift+→ +10 · [ 或 - 减速 · ] 或 = 加速 · B 买入 · S 卖出 · F 平仓 · Esc 取消画线',
+    '快捷键：空格键 播放／暂停 · → 下一根 · ↓ 上一根 · Shift+→ +10 · [ 减速 · ] 加速 · B 买入 · S 卖出 · F 平仓 · Esc 取消画线',
 };

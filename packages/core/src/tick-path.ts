@@ -22,7 +22,7 @@ export interface TickPathInput {
   /** uint32 seed. Mixed with barIndex and bar.time so adjacent bars diverge. */
   readonly seed: number;
   readonly barIndex: number;
-  /** Length of the bar in seconds. Ticks span [bar.time, bar.time + timeframeSeconds]. */
+  /** Length of the bar in seconds. Ticks span [bar.time, bar.time + timeframeSeconds). */
   readonly timeframeSeconds: number;
   /** Points in the path, including open and close. Default {@link DEFAULT_TICKS_PER_BAR}. */
   readonly ticksPerBar?: number;
@@ -117,10 +117,14 @@ export function generateTickPath(input: TickPathInput): Tick[] {
     throw new RangeError('bar OHLC is inconsistent');
   }
 
-  const times = (n: number): number[] =>
-    Array.from({ length: n }, (_, i) =>
-      i === n - 1 ? bar.time + tf : bar.time + (tf * i) / (n - 1),
+  const times = (n: number): number[] => {
+    // The next bar opens at bar.time + tf. Stamp the close one second earlier so a
+    // tick on the boundary does not roll the trading day before that bar exists.
+    const end = bar.time + Math.max(1, tf - 1);
+    return Array.from({ length: n }, (_, i) =>
+      i === n - 1 ? end : Math.min(end, bar.time + (tf * i) / (n - 1)),
     );
+  };
 
   if (high === low) {
     return times(ticksPerBar).map((time) => ({ time, price: open }));

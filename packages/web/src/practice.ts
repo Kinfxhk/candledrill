@@ -75,7 +75,13 @@ import {
   type DrawingFlags,
 } from './settings.js';
 import { managedStop, protectiveStop } from './stops.js';
-import { LiveSim, liveSimSeed } from './live-sim.js';
+import {
+  LiveSim,
+  alignFetchedSimBars,
+  liveSimSeed,
+  simBarQueryFrom,
+  SIM_BAR_PREFETCH,
+} from './live-sim.js';
 
 /** Steps kept for "Back" (rewind). Each entry is an engine state before one action. */
 const MAX_UNDO = 200;
@@ -213,6 +219,8 @@ export class PracticeView {
   private liveSim = false;
   private sim: LiveSim | null = null;
   private simFrom = 0;
+  /** Prefetched future source bars so live sim is not one HTTP call per bar. */
+  private simBuffer: Bar[] = [];
   private replaySnapshot: SessionStateDto | undefined;
   private replayCursor = 0;
   /** Last committed practice-bar OHLC per pane bucket, so a forming print does not erase it. */
@@ -1196,6 +1204,11 @@ export class PracticeView {
     if (want === null) return;
     // A stop on the wrong side of the last close would fill at once: leave it.
     if (side === 'long' ? want >= tr.lastClose : want <= tr.lastClose) return;
+    if (this.liveSim && this.sim) {
+      this.sim.modify(this.engineSettings(), stop.id, { price: want }, this.cursorTime);
+      this.syncLive(false);
+      return;
+    }
     await this.mutate(() => sessionsApi.modifyOrder(this.meta!.id, stop.id, { price: want }));
   }
 
@@ -1360,6 +1373,7 @@ export class PracticeView {
   private addCheckpoint(): void {
     if (!this.meta || !this.state) return;
     if (this.blindHidden) return toast(t('v1.rewindBlind'));
+    if (this.liveSim) return toast(t('v1.checkpointLive'));
     const n = (this.checkpoints.at(-1)?.n ?? 0) + 1;
     this.checkpoints = [
       ...this.checkpoints,
@@ -1459,7 +1473,7 @@ export class PracticeView {
     const btn = this.flattenBtn;
     if (!btn) return;
     this.flushPresent();
-    if (this.inFlight) {
+    if (this.inFlight && !(this.liveSim && this.sim)) {
       toast(t('pr.busy'));
       return;
     }
@@ -1689,7 +1703,7 @@ export class PracticeView {
   /** Step `n` practice bars (the buttons, keys and play all count in practice bars). */
   async stepBars(n: number): Promise<void> {
     if (this.liveSim) {
-      await this.advanceLive(n * DEFAULT_TICKS_PER_BAR);
+      await this.advanceLive(this.practiceSteps(n) * DEFAULT_TICKS_PER_BAR);
       return;
     }
     await this.step(this.practiceSteps(n));
@@ -2027,6 +2041,7 @@ export class PracticeView {
       this.cursorTime,
     );
     this.simFrom = this.cursorTime + 1;
+    this.simBuffer = [];
     this.priorLive.clear();
     this.liveSim = true;
     this.renderSimChrome();
@@ -2038,6 +2053,7 @@ export class PracticeView {
     this.pause();
     this.liveSim = false;
     this.sim = null;
+    this.simBuffer = [];
     this.priorLive.clear();
     if (this.replaySnapshot) {
       this.state = this.replaySnapshot;
@@ -2067,12 +2083,24 @@ export class PracticeView {
   private async fetchSimBar(): Promise<Bar | null> {
     if (!this.meta) return null;
     const revealedUntil = this.bars.at(-1)?.time ?? this.cursorTime;
-    const r = await api.barsFrom(this.meta.datasetId, this.simFrom, 1);
-    const bar = r.bars[0];
-    if (!bar) return null;
-    this.simFrom = bar.time + 1;
-    if (bar.time <= revealedUntil) return this.fetchSimBar();
-    return bar;
+    const blind = this.meta.settings.blind;
+    for (;;) {
+      while (this.simBuffer.length) {
+        const next = this.simBuffer.shift()!;
+        if (next.time > revealedUntil) return next;
+      }
+      const r = await api.barsFrom(
+        this.meta.datasetId,
+        simBarQueryFrom(this.simFrom, blind),
+        SIM_BAR_PREFETCH,
+      );
+      if (!r.bars.length) return null;
+      const bars = alignFetchedSimBars(r.bars, blind, this.meta.settings.tickSize);
+      this.simFrom = bars[bars.length - 1]!.time + 1;
+      const fresh = bars.filter((b) => b.time > revealedUntil);
+      if (!fresh.length) continue;
+      this.simBuffer.push(...fresh);
+    }
   }
 
   private paintLiveBar(source: Bar, commit: boolean): void {
@@ -2138,11 +2166,14 @@ export class PracticeView {
         const completed = this.sim.step(this.engineSettings());
         left--;
         if (completed) this.paintLiveBar(completed, true);
+        this.state = this.sim.state;
+        if (this.sim.lastTime !== undefined) this.cursorTime = this.sim.lastTime;
         if (this.sim.state.status !== 'active') {
           this.pause();
           this.syncLive(true);
           return;
         }
+        if (completed) await this.manageStop();
       }
       this.syncLive(true);
     } catch (err) {
@@ -2360,6 +2391,8 @@ export class PracticeView {
       document.querySelector('dialog[open]')
     )
       return;
+    if ((e.key === ' ' || e.key === 'Enter') && (target.closest('button') || target.closest('a')))
+      return;
     if (this.intro) {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -2385,6 +2418,10 @@ export class PracticeView {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const action = hotkeyAction(e.key, getSettings().keys);
     if (!action) return;
+    if (e.repeat && action === 'play') {
+      e.preventDefault();
+      return;
+    }
     e.preventDefault();
     switch (action) {
       case 'play':

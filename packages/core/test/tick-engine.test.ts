@@ -86,7 +86,7 @@ describe('tick matching', () => {
     expect(s.trading.position?.qty).toBe(1);
   });
 
-  it('fills a stop at the stop plus slippage, not at a tick beyond the stop', () => {
+  it('fills a gapped stop at the worse of the stop and the tick, plus slippage', () => {
     const settings = { ...BASE, slippageTicks: 1 };
     let s = createTickSim(settings, 99, T0);
     s = tickPlaceOrder(
@@ -98,7 +98,59 @@ describe('tick matching', () => {
     );
     expect(s.trading.fills).toHaveLength(0);
     s = stepTick(s, tick(1, 101), COSTS, settings);
+    expect(s.trading.fills[0]!.price).toBe(101.25);
+    s = createTickSim(settings, 99, T0);
+    s = tickPlaceOrder(
+      s,
+      settings,
+      COSTS,
+      { side: 'buy', type: 'stop', qty: 1, price: 100 },
+      tick(0, 99),
+    );
+    s = stepTick(s, tick(1, 100), COSTS, settings);
     expect(s.trading.fills[0]!.price).toBe(100.25);
+  });
+
+  it('gives a marketable limit the better of the limit and the tick', () => {
+    let s = createTickSim(BASE, 100, T0);
+    s = tickPlaceOrder(
+      s,
+      BASE,
+      FREE,
+      { side: 'buy', type: 'limit', qty: 1, price: 99 },
+      tick(0, 100),
+    );
+    s = stepTick(s, tick(1, 98), FREE, BASE);
+    expect(s.trading.fills[0]!.price).toBe(98);
+
+    const costs = { ...FREE, tickSize: 1 };
+    const settings = { ...BASE, tickSize: 1 };
+    s = createTickSim(settings, 10, T0);
+    s = tickPlaceOrder(
+      s,
+      settings,
+      costs,
+      { side: 'sell', type: 'limit', qty: 1, price: 1 },
+      tick(0, 2),
+    );
+    expect(s.trading.fills[0]!.price).toBe(2);
+    expect(s.trading.position?.qty).toBe(-1);
+  });
+
+  it('closes a bracket when the entry slips through its own take-profit', () => {
+    const settings = { ...BASE, slippageTicks: 4, tickSize: 0.25 };
+    const costs = { ...COSTS, slippageTicks: 4, tickSize: 0.25 };
+    let s = createTickSim(settings, 100, T0);
+    s = tickPlaceOrder(
+      s,
+      settings,
+      costs,
+      { side: 'buy', type: 'market', qty: 1, takeProfit: 100.5 },
+      tick(0, 100),
+    );
+    expect(s.trading.position).toBeNull();
+    expect(s.trading.trades[0]).toMatchObject({ exitReason: 'take-profit', exitPrice: 101 });
+    expect(s.trading.orders.filter((o) => o.status === 'working')).toHaveLength(0);
   });
 
   it('creates bracket children on the entry fill and does not evaluate them on that tick', () => {
