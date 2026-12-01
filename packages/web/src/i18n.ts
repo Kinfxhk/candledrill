@@ -513,7 +513,7 @@ const enBase = {
   'sim.ended': 'Live sim reached the end of the data.',
   'sim.toggle': 'Replay or synthetic live sim',
   shortcuts:
-    'Keys: Space play/pause · → next bar · ↓ previous bar · Shift+→ +10 · [ or - slower · ] or = faster · B buy · S sell · F flatten · Esc cancel drawing',
+    'Keys: Space play/pause · → next bar · ↓ previous bar · Shift+→ +10 · [ slower · ] faster · B buy · S sell · F flatten · Esc cancel drawing',
 } as const;
 
 export const en = { ...enBase, ...v1En };
@@ -1003,7 +1003,7 @@ const zhHantBase: Record<BaseKey, string> = {
   'sim.ended': '即時模擬已到數據結尾。',
   'sim.toggle': '重播或合成即時模擬',
   shortcuts:
-    '快捷鍵：空白鍵 播放／暫停 · → 下一根 · ↓ 上一根 · Shift+→ +10 · [ 或 - 減速 · ] 或 = 加速 · B 買入 · S 沽出 · F 平倉 · Esc 取消畫線',
+    '快捷鍵：空白鍵 播放／暫停 · → 下一根 · ↓ 上一根 · Shift+→ +10 · [ 減速 · ] 加速 · B 買入 · S 沽出 · F 平倉 · Esc 取消畫線',
 };
 
 export const zhHant: Record<MessageKey, string> = { ...zhHantBase, ...v1ZhHant };

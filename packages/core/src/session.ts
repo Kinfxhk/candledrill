@@ -101,6 +101,11 @@ export interface SessionState {
   readonly dayKey: number;
   /** Closing equity at the end of the previous trading day (basis of the daily loss rule). */
   readonly dayStartEquity: number;
+  /**
+   * Lowest equity marked today. For `dailyLossBasis: 'intraday'` this includes the
+   * adverse high/low, so the rules meter matches enforcement after the bar recovers.
+   */
+  readonly dayWorstEquity: number;
 }
 
 export function dayKeyOf(time: number, settings: SessionSettings): number {
@@ -174,9 +179,13 @@ export interface RuleStatus {
 export function ruleStatus(settings: SessionSettings, state: SessionState): RuleStatus {
   const eq = sessionEquity(settings, state);
   const peak = trailingPeak(settings, state);
+  const dailyMark =
+    (settings.dailyLossBasis ?? 'close') === 'intraday'
+      ? Math.min(eq, state.dayWorstEquity ?? eq)
+      : eq;
   return {
     dailyLossUsed: settings.dailyLossLimit
-      ? Math.max(0, state.dayStartEquity - eq) / settings.dailyLossLimit
+      ? Math.max(0, state.dayStartEquity - dailyMark) / settings.dailyLossLimit
       : null,
     trailingUsed: settings.trailingDrawdown
       ? Math.max(0, peak - eq) / settings.trailingDrawdown
@@ -194,14 +203,16 @@ export function upgradeState(
   settings: SessionSettings,
   raw:
     | SessionState
-    | (Omit<SessionState, 'version' | 'eodPeak' | 'intradayPeak'> & {
+    | (Omit<SessionState, 'version' | 'eodPeak' | 'intradayPeak' | 'dayWorstEquity'> & {
         readonly version: 1 | 2;
         readonly eodPeak?: number;
         readonly intradayPeak?: number;
+        readonly dayWorstEquity?: number;
       }),
 ): SessionState {
   const time = bars[Math.min(raw.cursor, bars.length - 1)]!.time;
   const equityPeak = raw.equityPeak ?? settings.startingBalance;
+  const dayStartEquity = raw.dayStartEquity ?? settings.startingBalance;
   const up: SessionState = {
     ...raw,
     version: 2,
@@ -212,7 +223,8 @@ export function upgradeState(
     maxDrawdown: raw.maxDrawdown ?? 0,
     maxDrawdownPct: raw.maxDrawdownPct ?? 0,
     dayKey: raw.dayKey ?? dayKeyOf(time, settings),
-    dayStartEquity: raw.dayStartEquity ?? settings.startingBalance,
+    dayStartEquity,
+    dayWorstEquity: raw.dayWorstEquity ?? dayStartEquity,
   };
   // Sessions finished by v0.1.0 could keep orders (e.g. a flatten) that can never fill.
   return atEnd(bars, up) ? endOfData(up) : up;
@@ -329,8 +341,11 @@ export const FILL_MODEL_NOTE =
   'limit orders at their price (or the open if it gaps through); stop orders at their price or the ' +
   'open if gapped, plus slippage. Bracket children follow the same rules from the moment their ' +
   'entry fills: if the stop-loss or take-profit is already crossed, they fill at the bar open (or ' +
-  'the entry price), never outside the bar. When one bar touches both the stop-loss and the ' +
-  'take-profit, the stop-loss is assumed to fill first. Drawdown and practice rules default to closing ' +
+  'the entry price), never outside the bar. A stop or market fill that slips through its own ' +
+  'take-profit closes at that fill instead of leaving an inverted working target. When one bar touches both the stop-loss and the ' +
+  'take-profit, the stop-loss is assumed to fill first. An intraday daily-loss or trailing breach ' +
+  "on the bar's adverse extreme is checked before a same-bar take-profit, so the wick is not hidden " +
+  'by the target; a target already through at the open still fills first. Drawdown and practice rules default to closing ' +
   'prices (trailing mode may use end-of-day, intraday high/low, or a static floor); the profit target counts only after estimated exit commission and ' +
   'slippage. At the end of the data an open position stays open, valued at the last close. ' +
   'R is N/A unless every entry of a trade had a stop-loss.';
@@ -434,6 +449,7 @@ export function createSession(
     maxDrawdownPct: 0,
     dayKey: dayKeyOf(bars[cursor]!.time, settings),
     dayStartEquity: settings.startingBalance,
+    dayWorstEquity: settings.startingBalance,
   };
 }
 
@@ -505,6 +521,67 @@ export interface StepResult {
   readonly revealed: Bar[];
 }
 
+function rollTradingDay(settings: SessionSettings, s: SessionState, time: number): SessionState {
+  const key = dayKeyOf(time, settings);
+  if (key === s.dayKey) return s;
+  const prevCloseEq = sessionEquity(settings, s);
+  return {
+    ...s,
+    dayKey: key,
+    dayStartEquity: prevCloseEq,
+    dayWorstEquity: prevCloseEq,
+    eodPeak: Math.max(s.eodPeak, prevCloseEq),
+  };
+}
+
+/** True when the open position's adverse extreme on `bar` already breaches an intraday rule. */
+function intradayWickBreaches(settings: SessionSettings, s: SessionState, bar: Bar): boolean {
+  if (s.status !== 'active') return false;
+  const pos = s.trading.position;
+  if (!pos || pos.qty === 0) return false;
+  const worst = equityAtPrice(settings, s, adverseMarkPrice(s, bar));
+  if (
+    settings.dailyLossLimit !== null &&
+    (settings.dailyLossBasis ?? 'close') === 'intraday' &&
+    s.dayStartEquity - worst >= settings.dailyLossLimit
+  ) {
+    return true;
+  }
+  return (
+    settings.trailingDrawdown !== null &&
+    settings.trailingDrawdownMode === 'intraday' &&
+    s.intradayPeak - worst >= settings.trailingDrawdown
+  );
+}
+
+/** Remember today's worst equity so the rules meter matches intraday enforcement. */
+function noteDayWorst(settings: SessionSettings, s: SessionState, bar: Bar): SessionState {
+  if ((settings.dailyLossBasis ?? 'close') !== 'intraday') return s;
+  const price = s.trading.position ? adverseMarkPrice(s, bar) : bar.close;
+  const worst = Math.min(
+    s.dayWorstEquity,
+    equityAtPrice(settings, s, price),
+    sessionEquity(settings, s),
+  );
+  return worst === s.dayWorstEquity ? s : { ...s, dayWorstEquity: worst };
+}
+
+function fillOptions(settings: SessionSettings, s: SessionState, bar: Bar) {
+  return {
+    skipIntrabarTakeProfit: (trading: SessionState['trading']) =>
+      intradayWickBreaches(settings, { ...s, trading }, bar),
+  };
+}
+
+function afterFills(settings: SessionSettings, s: SessionState, bar: Bar): SessionState {
+  s = noteDayWorst(settings, s, bar);
+  if (settings.trailingDrawdownMode === 'intraday') {
+    const fav = equityAtPrice(settings, s, favourableMarkPrice(s, bar));
+    if (fav > s.intradayPeak) s = { ...s, intradayPeak: fav };
+  }
+  return applyRules(settings, s, bar);
+}
+
 /**
  * When a practice bar spanning source indices [lo..hi] closes, return it.
  * `processBar` must receive `index = lo` so orders placed mid-bucket
@@ -537,25 +614,18 @@ function applyPracticeClose(
   practiceBar: Bar,
   startIndex: number,
 ): SessionState {
-  const key = dayKeyOf(practiceBar.time, settings);
-  if (key !== s.dayKey) {
-    const prevCloseEq = sessionEquity(settings, s);
-    s = {
-      ...s,
-      dayKey: key,
-      dayStartEquity: prevCloseEq,
-      eodPeak: Math.max(s.eodPeak, prevCloseEq),
-    };
-  }
+  s = rollTradingDay(settings, s, practiceBar.time);
   s = markEquity(settings, {
     ...s,
-    trading: processBar(s.trading, costs, practiceBar, startIndex),
+    trading: processBar(
+      s.trading,
+      costs,
+      practiceBar,
+      startIndex,
+      fillOptions(settings, s, practiceBar),
+    ),
   });
-  if (settings.trailingDrawdownMode === 'intraday') {
-    const fav = equityAtPrice(settings, s, favourableMarkPrice(s, practiceBar));
-    if (fav > s.intradayPeak) s = { ...s, intradayPeak: fav };
-  }
-  return applyRules(settings, s, practiceBar);
+  return afterFills(settings, s, practiceBar);
 }
 
 /** Reveal up to `count` more source bars (chart). Fills run on practice-TF closes. */
@@ -588,26 +658,13 @@ export function stepSession(
 
     if (!practiceTf || !aggOpts) {
       // Legacy 1:1 — each source bar is a practice bar.
-      const key = dayKeyOf(bar.time, settings);
-      if (key !== s.dayKey) {
-        const prevCloseEq = sessionEquity(settings, s);
-        s = {
-          ...s,
-          dayKey: key,
-          dayStartEquity: prevCloseEq,
-          eodPeak: Math.max(s.eodPeak, prevCloseEq),
-        };
-      }
+      s = rollTradingDay(settings, s, bar.time);
       s = markEquity(settings, {
         ...s,
         cursor,
-        trading: processBar(s.trading, costs, bar, cursor),
+        trading: processBar(s.trading, costs, bar, cursor, fillOptions(settings, s, bar)),
       });
-      if (settings.trailingDrawdownMode === 'intraday') {
-        const fav = equityAtPrice(settings, s, favourableMarkPrice(s, bar));
-        if (fav > s.intradayPeak) s = { ...s, intradayPeak: fav };
-      }
-      s = applyRules(settings, s, bar);
+      s = afterFills(settings, s, bar);
       continue;
     }
 

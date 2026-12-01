@@ -6,6 +6,7 @@
 
 import {
   costModel,
+  disguiseBars,
   formingBar,
   generateTickPath,
   stepTick,
@@ -21,6 +22,34 @@ import {
   type SessionState,
   type TickSimState,
 } from '@candledrill/core';
+
+export const SIM_BAR_PREFETCH = 20;
+
+/** Query the real dataset time when the chart is still on a revealed blind offset. */
+export function simBarQueryFrom(
+  simFrom: number,
+  blind: { revealed?: boolean; timeShift?: number } | null | undefined,
+): number {
+  if (!blind?.revealed || blind.timeShift === undefined) return simFrom;
+  return simFrom - blind.timeShift;
+}
+
+/**
+ * After a blind reveal the chart is still the disguised series. Future sim bars
+ * from the dataset are raw — shift them onto that series so prices do not mix.
+ */
+export function alignFetchedSimBars(
+  bars: readonly Bar[],
+  blind: { revealed?: boolean; timeShift?: number; priceOffset?: number } | null | undefined,
+  tickSize: number,
+): Bar[] {
+  if (!blind?.revealed || blind.priceOffset === undefined) return bars.slice();
+  return disguiseBars(
+    bars,
+    { timeShift: blind.timeShift ?? 0, priceOffset: blind.priceOffset },
+    tickSize,
+  );
+}
 
 export function liveSimSeed(datasetId: number, sessionId: number): number {
   return (Math.imul(datasetId + 1, 0x9e3779b9) ^ (sessionId >>> 0)) >>> 0;

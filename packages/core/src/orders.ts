@@ -190,6 +190,20 @@ export function roundToTick(price: number, tickSize: number): number {
   return Number((ticks * tickSize).toFixed(tickDecimals(tickSize)));
 }
 
+/**
+ * Adverse slippage can push a sell (or a short cover's mirror) to 0 or below.
+ * Fills stay on the tick grid and at least one tick, so a price is never non-positive.
+ */
+export function clampFillPrice(price: number, tickSize: number): number {
+  const rounded = roundToTick(price, tickSize);
+  return rounded < tickSize ? tickSize : rounded;
+}
+
+function adverseFill(side: Side, price: number, costs: CostModel): number {
+  const slip = costs.slippageTicks * costs.tickSize;
+  return clampFillPrice(side === 'buy' ? price + slip : price - slip, costs.tickSize);
+}
+
 export function emptyTrading(lastClose: number): TradingState {
   return {
     nextId: 1,
@@ -443,9 +457,7 @@ interface Trigger {
 
 /** Would `o` trigger on `bar`, and at what price? */
 export function triggerOf(o: Order, bar: Bar, costs: CostModel): Trigger | null {
-  const slip = costs.slippageTicks * costs.tickSize;
-  const adverse = (p: number) =>
-    roundToTick(o.side === 'buy' ? p + slip : p - slip, costs.tickSize);
+  const adverse = (p: number) => adverseFill(o.side, p, costs);
   if (o.type === 'market') return { price: adverse(bar.open), atOpen: true };
   const p = o.price!;
   if (o.type === 'limit') {
@@ -667,6 +679,11 @@ function makeChild(
  *
  * Fills therefore never happen at a price the bar model does not allow.
  */
+/** Entry fill already through its own take-profit (slippage or a gap). */
+function slippedThroughTakeProfit(side: Side, fillPrice: number, takeProfit: number): boolean {
+  return side === 'buy' ? fillPrice >= takeProfit : fillPrice <= takeProfit;
+}
+
 function resolveEntryBarChildren(
   t: TradingState,
   costs: CostModel,
@@ -676,6 +693,7 @@ function resolveEntryBarChildren(
   qty: number,
   sl: Order | null,
   tp: Order | null,
+  skipIntrabarTakeProfit?: (t: TradingState) => boolean,
 ): TradingState {
   const after: Bar = entryTrig.atOpen ? bar : { ...bar, open: entry.price! };
   const options: { child: Order; trig: Trigger }[] = [];
@@ -685,8 +703,20 @@ function resolveEntryBarChildren(
   }
   if (tp) {
     const trig = triggerOf(tp, after, costs);
+    const hideWick = !!(trig && !trig.atOpen && skipIntrabarTakeProfit?.(t));
     // On an intrabar entry the take-profit may only fill if it is marketable at the entry.
-    if (trig && (entryTrig.atOpen || trig.atOpen)) options.push({ child: tp, trig });
+    if (trig && (entryTrig.atOpen || trig.atOpen) && !hideWick) {
+      options.push({ child: tp, trig });
+    } else if (
+      !hideWick &&
+      !skipIntrabarTakeProfit?.(t) &&
+      tp.price !== null &&
+      slippedThroughTakeProfit(entry.side, entryTrig.price, tp.price)
+    ) {
+      // The fill itself is past the target. Close at that price so a sell limit
+      // below a long entry (or the short mirror) is not left working inverted.
+      options.push({ child: tp, trig: { price: entryTrig.price, atOpen: true } });
+    }
   }
   if (options.length === 0) return t;
   // Same priority as processBar: crossed-at-open first, then stop-loss before take-profit.
@@ -719,12 +749,22 @@ function resolveEntryBarChildren(
   });
 }
 
+export interface ProcessBarOptions {
+  /**
+   * Skip an intrabar take-profit when the open position's adverse extreme on this
+   * bar already breaches an intraday rule. The target must not hide that wick.
+   * An at-open gap through the target still fills: the open is before the wick.
+   */
+  skipIntrabarTakeProfit?: (t: TradingState) => boolean;
+}
+
 /** Fill working orders against a newly revealed bar, then mark to market at its close. */
 export function processBar(
   t: TradingState,
   costs: CostModel,
   bar: Bar,
   index: number,
+  options?: ProcessBarOptions,
 ): TradingState {
   let s = t;
   const candidates = s.orders
@@ -741,6 +781,9 @@ export function processBar(
   for (const { o: original, trig } of candidates) {
     const o = s.orders.find((x) => x.id === original.id)!;
     if (o.status !== 'working') continue;
+    if (o.role === 'take-profit' && !trig.atOpen && options?.skipIntrabarTakeProfit?.(s)) {
+      continue;
+    }
     let qty = o.qty;
     if (o.role !== 'entry') {
       const pos = s.position;
@@ -776,7 +819,17 @@ export function processBar(
         tp = makeChild(o, 'take-profit', qty, o.takeProfit, s.nextId, index, bar.time);
         s = { ...s, nextId: s.nextId + 1, orders: [...s.orders, tp] };
       }
-      s = resolveEntryBarChildren(s, costs, bar, o, trig, qty, sl, tp);
+      s = resolveEntryBarChildren(
+        s,
+        costs,
+        bar,
+        o,
+        trig,
+        qty,
+        sl,
+        tp,
+        options?.skipIntrabarTakeProfit,
+      );
     }
   }
   return { ...s, lastClose: bar.close };
@@ -792,8 +845,7 @@ export function forceClose(
   let s = cancelWhere(t, () => true, 'practice rule');
   if (!s.position) return s;
   const side: Side = s.position.qty > 0 ? 'sell' : 'buy';
-  const slip = costs.slippageTicks * costs.tickSize;
-  const px = roundToTick(side === 'sell' ? price - slip : price + slip, costs.tickSize);
+  const px = adverseFill(side, price, costs);
   s = applyFill(s, costs, {
     orderId: 0,
     side,

@@ -226,6 +226,39 @@ describe('bracket children on the entry bar', () => {
     // Entry 102 + 1 slip; stop-loss 100 - 1 slip.
     expect(t.trades[0]).toMatchObject({ entryPrice: 103, exitPrice: 99, exitReason: 'stop-loss' });
   });
+
+  it('clamps adverse slippage so a fill never prints at or below zero', () => {
+    const costs: CostModel = {
+      tickSize: 0.25,
+      pointValue: 1,
+      commissionPerContract: 0,
+      slippageTicks: 4,
+    };
+    const t = one(costs, { side: 'sell', type: 'market', qty: 1 }, bar(1, 0.5, 0.5, 0.25, 0.5));
+    expect(t.fills[0]!.price).toBe(0.25);
+    expect(t.fills[0]!.price).toBeGreaterThan(0);
+  });
+
+  it('a stop entry that slips through its own take-profit does not leave an inverted target', () => {
+    const costs: CostModel = {
+      tickSize: 1,
+      pointValue: 1,
+      commissionPerContract: 0,
+      slippageTicks: 3,
+    };
+    const t = one(
+      costs,
+      { side: 'buy', type: 'stop', qty: 1, price: 100, takeProfit: 102 },
+      bar(1, 99, 101, 98, 100),
+    );
+    expect(t.position).toBeNull();
+    expect(workingOrders(t).filter((o) => o.role === 'take-profit')).toHaveLength(0);
+    expect(t.trades[0]).toMatchObject({
+      entryPrice: 103,
+      exitPrice: 103,
+      exitReason: 'take-profit',
+    });
+  });
 });
 
 describe('property: no fill outside what the bar model allows', () => {
@@ -295,7 +328,13 @@ describe('property: no fill outside what the bar model allows', () => {
           for (const f of t.fills) {
             const b = bars.find((x) => x.time === f.time)!;
             const o = t.orders.find((x) => x.id === f.orderId)!;
-            const pad = o.type === 'limit' ? 0 : slip;
+            const parent =
+              o.parentId != null ? t.orders.find((p) => p.id === o.parentId) : undefined;
+            const atEntry =
+              o.role === 'take-profit' &&
+              parent?.fillPrice != null &&
+              Math.abs(f.price - parent.fillPrice) < 1e-9;
+            const pad = o.type === 'limit' && !atEntry ? 0 : slip;
             expect(f.price).toBeGreaterThanOrEqual(b.low - pad);
             expect(f.price).toBeLessThanOrEqual(b.high + pad);
             // Adverse slippage only ever makes the fill worse, never better than the bar.

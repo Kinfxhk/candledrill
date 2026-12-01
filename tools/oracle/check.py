@@ -71,8 +71,9 @@ def check_fills(ci, c):
         sgn = 1 if f["side"] == "buy" else -1
         if f["role"] == "rule":
             mode = st.get("trailingDrawdownMode", "close")
-            if mode == "intraday":
-                # v4: intraday trailing may force-close at the adverse high/low, not the close.
+            daily = st.get("dailyLossBasis", "close")
+            if mode == "intraday" or daily == "intraday":
+                # v4: intraday trailing or intraday daily loss may force-close at the adverse high/low.
                 if not (b["low"] - slip - 1e-9 <= f["price"] <= b["high"] + slip + 1e-9):
                     fail(ci, f"intraday rule close {f['id']} at {f['price']} outside bar±slip")
             else:

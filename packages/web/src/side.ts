@@ -170,7 +170,16 @@ export class SidePanel {
         label('pr.sl', this.sl),
         label('pr.tp', this.tp),
       ),
-      el('p', { class: 'muted small', 'data-i18n': 'pr.bracketHint' }, t('pr.bracketHint')),
+      el(
+        'details',
+        { class: 'hint-disclosure' },
+        el(
+          'summary',
+          { class: 'hint-ico', 'data-testid': 'ticket-hint', 'aria-label': t('v1.hintInfo') },
+          'i',
+        ),
+        el('p', { class: 'muted small', 'data-i18n': 'pr.bracketHint' }, t('pr.bracketHint')),
+      ),
       this.riskBox,
       el('div', { class: 'grid2', style: 'margin-top:10px' }, this.buyBtn, this.sellBtn),
       el('div', { style: 'margin-top:6px' }, this.flattenBtn),
@@ -182,7 +191,12 @@ export class SidePanel {
       { class: 'card' },
       el('h3', { 'data-i18n': 'pr.position' }, t('pr.position')),
       this.positionBox,
-      el('p', { class: 'muted small', 'data-i18n': 'pr.realizedHint' }, t('pr.realizedHint')),
+      el(
+        'details',
+        { class: 'hint-disclosure' },
+        el('summary', { class: 'hint-ico', 'aria-label': t('v1.hintInfo') }, 'i'),
+        el('p', { class: 'muted small', 'data-i18n': 'pr.realizedHint' }, t('pr.realizedHint')),
+      ),
     );
     this.extra = el('div', { style: 'display:flex;flex-direction:column;gap:10px' });
     this.ordersBox = el('div', { 'data-testid': 'orders' });
@@ -294,11 +308,57 @@ export class SidePanel {
     this.renderRisk();
   }
 
-  /** Stop / target the ticket would place for a buy now (for the chart preview). */
-  previewBracket(): { stopLoss: number | null; takeProfit: number | null } | null {
+  /** Stop / target the ticket would place for a buy and a sell (chart preview). */
+  previewBracket(): {
+    buy: { stopLoss: number | null; takeProfit: number | null };
+    sell: { stopLoss: number | null; takeProfit: number | null };
+  } | null {
     if (!this.settings || !this.state) return null;
-    const o = ticketOrder(this.settings, this.state.trading.lastClose, this.ticketInputs(), 'buy');
-    return { stopLoss: o.stopLoss ?? null, takeProfit: o.takeProfit ?? null };
+    const last = this.state.trading.lastClose;
+    const input = this.ticketInputs();
+    const sideOf = (side: Side) => {
+      const o = ticketOrder(this.settings!, last, input, side);
+      return { stopLoss: o.stopLoss ?? null, takeProfit: o.takeProfit ?? null };
+    };
+    return { buy: sideOf('buy'), sell: sideOf('sell') };
+  }
+
+  qtyValue(): number {
+    const n = Math.round(Number(this.qty.value));
+    return Number.isInteger(n) && n >= 1 ? n : 1;
+  }
+
+  setQty(n: number): void {
+    this.qty.value = String(Math.max(1, Math.min(10000, Math.round(n))));
+    this.renderRisk();
+    this.actions.ticketChanged?.();
+  }
+
+  /** Ticket quantity and brackets, at an explicit type and price. */
+  orderAt(side: Side, type: OrderType, price: number | null): OrderRequest {
+    if (!this.settings || !this.state) {
+      return { side, type, qty: this.qtyValue(), price };
+    }
+    return ticketOrder(
+      this.settings,
+      this.state.trading.lastClose,
+      {
+        ...this.ticketInputs(),
+        type,
+        price: price === null ? this.price.value : String(price),
+      },
+      side,
+    );
+  }
+
+  openModify(orderId: number): void {
+    const o = this.state && workingOrders(this.state.trading).find((x) => x.id === orderId);
+    if (o) this.openModifyDialog(o);
+  }
+
+  /** @deprecated use previewBracket() */
+  previewBuy(): { stopLoss: number | null; takeProfit: number | null } | null {
+    return this.previewBracket()?.buy ?? null;
   }
 
   /** Market-style submit from the compact trade bar with its own quantity. */
@@ -417,7 +477,12 @@ export class SidePanel {
       },
       el('summary', { 'data-i18n': 'risk.title' }, t('risk.title')),
       el('div', { class: 'risk-sides' }, ...sides),
-      el('p', { class: 'muted small' }, t('risk.notice')),
+      el(
+        'details',
+        { class: 'hint-disclosure' },
+        el('summary', { class: 'hint-ico', 'aria-label': t('v1.hintInfo') }, 'i'),
+        el('p', { class: 'muted small', 'data-i18n': 'risk.notice' }, t('risk.notice')),
+      ),
       details(
         'assumptions',
         'risk.assumptions',

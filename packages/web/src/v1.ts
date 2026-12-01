@@ -218,6 +218,13 @@ export function mountSettings(button: HTMLElement): void {
         { class: 'row', style: 'margin-top:8px' },
         row(check('previewBracket', s.previewBracket), 'v1.setPreview'),
         row(check('magnet', s.magnet), 'v1.setMagnet'),
+        row(check('showBidAsk', s.showBidAsk), 'v1.setBidAsk'),
+        row(check('showBarCountdown', s.showBarCountdown), 'v1.setCountdown'),
+      ),
+      el(
+        'div',
+        { class: 'grid3', style: 'margin-top:8px' },
+        field('v1.setSpread', numN('spreadTicks', s.spreadTicks)),
       ),
       el('h3', { 'data-i18n': 'v1.setHotkeys' }, t('v1.setHotkeys')),
       keyTable,
@@ -251,6 +258,9 @@ export function mountSettings(button: HTMLElement): void {
         trailTicks: n('trailTicks'),
         previewBracket: fd.get('previewBracket') === 'on',
         magnet: fd.get('magnet') === 'on',
+        showBidAsk: fd.get('showBidAsk') === 'on',
+        spreadTicks: n('spreadTicks') ?? 1,
+        showBarCountdown: fd.get('showBarCountdown') === 'on',
         keys,
       });
       toast(t('v1.setSaved'));

@@ -205,10 +205,20 @@ body.in-practice header.app select {
   border-radius: var(--r);
 }
 .ohlc-legend {
-  top: 40px;
-  left: var(--sp2);
+  top: 48px;
+  left: 48px;
   font-size: var(--fs-xs);
   line-height: 16px;
+}
+.chart-cell + .chart-cell .ohlc-legend {
+  top: 8px;
+  left: 48px;
+}
+@media (max-width: 899px), (max-height: 520px) {
+  .ohlc-legend {
+    top: 40px;
+    left: var(--sp2);
+  }
 }
 
 /* ---------- order ticket: equal columns, equal heights */

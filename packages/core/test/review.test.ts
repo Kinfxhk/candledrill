@@ -6,6 +6,7 @@ import {
   equityCurve,
   monteCarlo,
   rDistribution,
+  ruleStatus,
   sessionPlaceOrder,
   stepSession,
   type Bar,
@@ -121,5 +122,107 @@ describe('review analytics', () => {
     const intraAfter = stepSession(bars, intraSettings, intraInit, 1).state;
     expect(intraAfter.status).toBe('breached');
     expect(intraAfter.statusReason).toContain('daily loss limit');
+  });
+
+  it('intraday daily loss sees the wick before a same-bar take-profit', () => {
+    const bars: Bar[] = [
+      { time: 0, open: 100, high: 100, low: 100, close: 100, volume: 1 },
+      { time: 60, open: 100, high: 100, low: 100, close: 100, volume: 1 },
+      { time: 120, open: 100, high: 112, low: 88, close: 105, volume: 1 },
+    ];
+    const settings: SessionSettings = {
+      symbol: 'SYNTH',
+      tickSize: 1,
+      pointValue: 10,
+      commissionPerContract: 0,
+      slippageTicks: 0,
+      startingBalance: 1000,
+      dailyLossLimit: 100,
+      dailyLossBasis: 'intraday',
+      trailingDrawdown: null,
+      trailingDrawdownMode: 'close',
+      profitTarget: null,
+      utcOffsetMinutes: 0,
+      dayStartMinutes: 0,
+      anchorMinutes: 0,
+    };
+    let s = sessionPlaceOrder(bars, settings, createSession(bars, settings, 0), {
+      side: 'buy',
+      type: 'market',
+      qty: 1,
+      takeProfit: 110,
+    });
+    s = stepSession(bars, settings, s, 2).state;
+    expect(s.status).toBe('breached');
+    expect(s.statusReason).toContain('daily loss limit');
+    expect(s.trading.trades[0]!.exitReason).toBe('rule');
+  });
+
+  it('a take-profit already through at the open is not undone by the wick', () => {
+    const bars: Bar[] = [
+      { time: 0, open: 100, high: 100, low: 100, close: 100, volume: 1 },
+      { time: 60, open: 100, high: 100, low: 100, close: 100, volume: 1 },
+      { time: 120, open: 110, high: 112, low: 80, close: 108, volume: 1 },
+    ];
+    const settings: SessionSettings = {
+      symbol: 'SYNTH',
+      tickSize: 1,
+      pointValue: 10,
+      commissionPerContract: 0,
+      slippageTicks: 0,
+      startingBalance: 1000,
+      dailyLossLimit: 100,
+      dailyLossBasis: 'intraday',
+      trailingDrawdown: null,
+      trailingDrawdownMode: 'close',
+      profitTarget: null,
+      utcOffsetMinutes: 0,
+      dayStartMinutes: 0,
+      anchorMinutes: 0,
+    };
+    let s = sessionPlaceOrder(bars, settings, createSession(bars, settings, 0), {
+      side: 'buy',
+      type: 'market',
+      qty: 1,
+      takeProfit: 105,
+    });
+    s = stepSession(bars, settings, s, 2).state;
+    expect(s.status).not.toBe('breached');
+    expect(s.trading.trades[0]).toMatchObject({ exitReason: 'take-profit', exitPrice: 110 });
+  });
+
+  it('ruleStatus uses the intraday adverse mark, not only the close', () => {
+    const bars: Bar[] = [
+      { time: 0, open: 100, high: 100, low: 100, close: 100, volume: 1 },
+      { time: 60, open: 100, high: 101, low: 90, close: 99, volume: 1 },
+      { time: 120, open: 99, high: 99, low: 99, close: 99, volume: 1 },
+    ];
+    const settings: SessionSettings = {
+      symbol: 'SYNTH',
+      tickSize: 1,
+      pointValue: 10,
+      commissionPerContract: 0,
+      slippageTicks: 0,
+      startingBalance: 1000,
+      dailyLossLimit: 200,
+      dailyLossBasis: 'intraday',
+      trailingDrawdown: null,
+      trailingDrawdownMode: 'close',
+      profitTarget: null,
+      utcOffsetMinutes: 0,
+      dayStartMinutes: 0,
+      anchorMinutes: 0,
+    };
+    let s = sessionPlaceOrder(bars, settings, createSession(bars, settings, 0), {
+      side: 'buy',
+      type: 'market',
+      qty: 1,
+    });
+    s = stepSession(bars, settings, s, 1).state;
+    expect(s.status).toBe('active');
+    expect(ruleStatus(settings, s).dailyLossUsed).toBeCloseTo(100 / 200);
+    expect(ruleStatus({ ...settings, dailyLossBasis: 'close' }, s).dailyLossUsed).toBeCloseTo(
+      10 / 200,
+    );
   });
 });

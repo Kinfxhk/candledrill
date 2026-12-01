@@ -319,48 +319,48 @@ export class RulesStrip {
   render(settings: SessionSettings, state: SessionState): void {
     const metrics = practiceGlance(settings, state);
     if (metrics.length === 0) {
-      this.body.replaceChildren(
-        el('p', { class: 'muted rules-strip-empty', 'data-i18n': 'pr.noRules' }, t('pr.noRules')),
-      );
-    } else {
-      this.body.replaceChildren(
-        ...metrics.map((m) => {
-          const pct = Math.min(100, Math.max(0, (m.frac ?? 0) * 100));
-          const title = [
-            ...m.title.map((f) => `${t(f.label)} ${fmtMoney(f.amount)}`),
-            m.note ? t(m.note) : '',
-          ]
-            .filter(Boolean)
-            .join(' · ');
-          const meter = el(
-            'span',
-            {
-              class: 'meter',
-              role: 'meter',
-              'aria-valuemin': '0',
-              'aria-valuemax': '100',
-              'aria-valuenow': pct.toFixed(0),
-              'aria-label': t(m.label),
-            },
-            el('span', { style: `width:${pct.toFixed(1)}%` }),
-          );
-          return el(
-            'span',
-            {
-              class: `rules-metric${m.hot ? ' hot' : ''}${m.goal ? ' goal' : ''}`,
-              'data-metric': m.id,
-              ...(title ? { title } : {}),
-            },
-            el('span', { class: 'k' }, t(m.label)),
-            el('span', { class: 'v num' }, `${pct.toFixed(0)}% · ${fmtMoney(m.limit)}`),
-            ...m.line.map((f) =>
-              el('span', { class: 'v num fact' }, `${t(f.label)} ${fmtMoney(f.amount)}`),
-            ),
-            meter,
-          );
-        }),
-      );
+      this.el.classList.add('is-empty');
+      this.body.replaceChildren();
+      return;
     }
+    this.el.classList.remove('is-empty');
+    this.body.replaceChildren(
+      ...metrics.map((m) => {
+        const pct = Math.min(100, Math.max(0, (m.frac ?? 0) * 100));
+        const title = [
+          ...m.title.map((f) => `${t(f.label)} ${fmtMoney(f.amount)}`),
+          m.note ? t(m.note) : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        const meter = el(
+          'span',
+          {
+            class: 'meter',
+            role: 'meter',
+            'aria-valuemin': '0',
+            'aria-valuemax': '100',
+            'aria-valuenow': pct.toFixed(0),
+            'aria-label': t(m.label),
+          },
+          el('span', { style: `width:${pct.toFixed(1)}%` }),
+        );
+        return el(
+          'span',
+          {
+            class: `rules-metric${m.hot ? ' hot' : ''}${m.goal ? ' goal' : ''}`,
+            'data-metric': m.id,
+            ...(title ? { title } : {}),
+          },
+          el('span', { class: 'k' }, t(m.label)),
+          el('span', { class: 'v num' }, `${pct.toFixed(0)}% · ${fmtMoney(m.limit)}`),
+          ...m.line.map((f) =>
+            el('span', { class: 'v num fact' }, `${t(f.label)} ${fmtMoney(f.amount)}`),
+          ),
+          meter,
+        );
+      }),
+    );
     this.paintToggle();
     if (!this.drag) this.reclamp();
   }

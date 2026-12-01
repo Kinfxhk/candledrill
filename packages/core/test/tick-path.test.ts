@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_TICKS_PER_BAR, generateTickPath, type Bar } from '../src/index.js';
+import { DEFAULT_TICKS_PER_BAR, dayKeyOf, generateTickPath, type Bar } from '../src/index.js';
 
 const bar: Bar = {
   time: 1_700_000_000,
@@ -46,12 +46,12 @@ describe('tick path', () => {
     }
   });
 
-  it('spaces time uniformly across the bar', () => {
+  it('spaces time uniformly across the bar and ends one second before the next open', () => {
     const ticks = path(7, 1, 5);
     expect(ticks[0]!.time).toBe(bar.time);
-    expect(ticks.at(-1)!.time).toBe(bar.time + 60);
+    expect(ticks.at(-1)!.time).toBe(bar.time + 59);
     for (let i = 0; i < ticks.length; i++) {
-      const expected = i === ticks.length - 1 ? bar.time + 60 : bar.time + (60 * i) / 4;
+      const expected = i === ticks.length - 1 ? bar.time + 59 : bar.time + (60 * i) / 4;
       expect(ticks[i]!.time).toBeCloseTo(expected, 8);
     }
   });
@@ -82,5 +82,35 @@ describe('tick path', () => {
     expect(ticks.at(-1)!.price).toBe(98);
     expect(Math.max(...ticks.map((t) => t.price))).toBe(102);
     expect(Math.min(...ticks.map((t) => t.price))).toBe(98);
+  });
+
+  it('keeps the last tick inside the bar so the trading day does not roll one tick early', () => {
+    const boundary = 86_400;
+    const pinned: Bar = { time: boundary - 60, open: 10, high: 11, low: 9, close: 10, volume: 1 };
+    const ticks = generateTickPath({
+      bar: pinned,
+      seed: 1,
+      barIndex: 0,
+      timeframeSeconds: 60,
+      ticksPerBar: 4,
+    });
+    const clock = {
+      symbol: 'SYNTH',
+      tickSize: 1,
+      pointValue: 1,
+      commissionPerContract: 0,
+      slippageTicks: 0,
+      startingBalance: 1,
+      dailyLossLimit: null,
+      trailingDrawdown: null,
+      trailingDrawdownMode: 'close' as const,
+      profitTarget: null,
+      utcOffsetMinutes: 0,
+      dayStartMinutes: 0,
+      anchorMinutes: 0,
+    };
+    expect(ticks.at(-1)!.time).toBe(pinned.time + 59);
+    expect(dayKeyOf(ticks.at(-1)!.time, clock)).toBe(dayKeyOf(pinned.time, clock));
+    expect(dayKeyOf(pinned.time + 60, clock)).not.toBe(dayKeyOf(pinned.time, clock));
   });
 });
