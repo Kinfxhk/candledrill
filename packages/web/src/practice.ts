@@ -18,11 +18,14 @@ import {
   tapeAtOrBefore,
   practiceChartTimeframes,
   roundToTick,
+  tickDecimals,
   workingOrders,
   type Bar,
   type OrderChange,
   type OrderRequest,
+  type OrderType,
   type SessionSettings as EngineSettings,
+  type Side,
   type Trade,
 } from '@candledrill/core';
 import {
@@ -38,6 +41,7 @@ import {
   readTheme,
   withAlpha,
   type Drawing,
+  type ChartContextHit,
   type MarkerSpec,
   type PriceLineSpec,
 } from './chart.js';
@@ -59,6 +63,7 @@ import {
 import { practiceClockText } from './clock.js';
 import { mountCountdown, takeCountdownPending } from './countdown.js';
 import type { SessionCountdown } from './countdown.js';
+import { closeContextMenu, openContextMenu, type ContextMenuItem } from './context-menu.js';
 import { getLang, t, type MessageKey } from './i18n.js';
 import { statusReasonText } from './labels.js';
 import { el, fmtMoney, fmtTime, fromLocalInput, tfLabel, toLocalInput, toast } from './format.js';
@@ -70,9 +75,11 @@ import {
   hotkeyAction,
   onSettings,
   readDrawingFlags,
+  saveSettings,
   sessionProfile,
   writeDrawingFlags,
   type DrawingFlags,
+  type DrawingStyle,
 } from './settings.js';
 import { managedStop, protectiveStop } from './stops.js';
 import {
@@ -209,6 +216,8 @@ export class PracticeView {
   private tape = new Map<number, SessionStateDto>();
   private barMenu: HTMLElement | undefined;
   private barMenuCloser: ((ev: Event) => void) | undefined;
+  private quickTrade: HTMLElement | undefined;
+  private concealDrawings = false;
   private checkpoints: Checkpoint[] = [];
   private rulesView: RulesView | undefined;
   private rulesStrip: RulesStrip | undefined;
@@ -480,8 +489,31 @@ export class PracticeView {
     const chartCol = el('div', { class: 'chart-col' });
     this.rulesStrip = new RulesStrip(chartCol);
     chartCol.append(charts);
-    const side = el('aside', { class: 'side', 'data-testid': 'side' });
-    const workspace = el('div', { class: 'workspace' }, chartCol, side);
+    this.quickTrade = this.buildQuickTrade();
+    charts.append(this.quickTrade);
+    const sideToggle = el(
+      'button',
+      {
+        type: 'button',
+        class: 'side-toggle',
+        'data-testid': 'btn-toggle-side',
+        'aria-expanded': 'true',
+        'aria-controls': 'practice-side',
+        title: t('v1.sideCollapse'),
+        'aria-label': t('v1.sideCollapse'),
+      },
+      '⟩',
+    );
+    const side = el('aside', { class: 'side', id: 'practice-side', 'data-testid': 'side' });
+    sideToggle.addEventListener('click', () => {
+      const collapsed = workspace.classList.toggle('side-collapsed');
+      sideToggle.setAttribute('aria-expanded', String(!collapsed));
+      sideToggle.textContent = collapsed ? '⟨' : '⟩';
+      const key = collapsed ? 'v1.sideExpand' : 'v1.sideCollapse';
+      sideToggle.title = t(key);
+      sideToggle.setAttribute('aria-label', t(key));
+    });
+    const workspace = el('div', { class: 'workspace' }, chartCol, sideToggle, side);
     const bottom = el('div', { class: 'bottom', 'data-testid': 'bottom' });
     const summary = el('section', {
       class: 'completion-summary',
@@ -719,10 +751,15 @@ export class PracticeView {
 
   private renderDrawings(): void {
     const hidden = new Set(this.flags.hidden);
+    if (this.concealDrawings) for (const d of this.drawings) hidden.add(d.id);
     const locked = new Set(this.flags.locked);
+    const styled = this.drawings.map((d) => {
+      const s = this.flags.style?.[d.id];
+      return s ? { ...d, ...s } : d;
+    });
     for (const p of this.panes) {
       p.chart.setDrawingFlags(hidden, locked);
-      p.chart.setDrawings(this.drawings, (time) => this.snap(p, time));
+      p.chart.setDrawings(styled, (time) => this.snap(p, time));
     }
     this.renderObjects();
   }
@@ -881,10 +918,7 @@ export class PracticeView {
     );
     chart.onDrawingDelete((id) => this.deleteDrawing(id));
     chart.onOrderLineDrag((orderId, price) => this.modifyOrderPrice(orderId, price));
-    chart.onBarContext((c) => {
-      if (c.time === null) return;
-      this.openBarMenu(c.clientX, c.clientY, c.time, pane.tf);
-    });
+    chart.onBarContext((c) => this.openChartMenu(pane, c));
     // Crosshair always follows across charts; the time axis follows when "Link charts" is on.
     chart.onCrosshair((time) => {
       for (const o of this.panes)
@@ -1326,45 +1360,354 @@ export class PracticeView {
     return prev !== null && this.tape.has(prev);
   }
 
-  private openBarMenu(clientX: number, clientY: number, time: number, barSeconds: number): void {
-    this.closeBarMenu();
-    if (this.intro || this.drawMode !== null || this.blindHidden) return;
-    const go = el(
-      'button',
-      {
-        type: 'button',
-        'data-testid': 'replay-from-here',
-        'data-i18n': 'pr.replayHere',
-      },
-      t('pr.replayHere'),
-    );
-    go.addEventListener('click', () => {
-      this.closeBarMenu();
-      void this.replayFromBar(time, barSeconds);
-    });
-    const menu = el('div', { class: 'bar-menu', role: 'menu', 'data-testid': 'bar-menu' }, go);
-    menu.style.left = `${Math.max(8, clientX)}px`;
-    menu.style.top = `${Math.max(8, clientY)}px`;
-    document.body.append(menu);
-    const rect = menu.getBoundingClientRect();
-    if (rect.right > window.innerWidth - 8)
-      menu.style.left = `${Math.max(8, window.innerWidth - rect.width - 8)}px`;
-    if (rect.bottom > window.innerHeight - 8)
-      menu.style.top = `${Math.max(8, window.innerHeight - rect.height - 8)}px`;
-    this.barMenu = menu;
-    const closer = (ev: Event) => {
-      if (menu.contains(ev.target as Node)) return;
-      this.closeBarMenu();
-    };
-    this.barMenuCloser = closer;
-    setTimeout(() => document.addEventListener('pointerdown', closer, true), 0);
-  }
-
   private closeBarMenu(): void {
     if (this.barMenuCloser) document.removeEventListener('pointerdown', this.barMenuCloser, true);
     this.barMenuCloser = undefined;
     this.barMenu?.remove();
     this.barMenu = undefined;
+    closeContextMenu();
+  }
+
+  private pxText(price: number): string {
+    const tick = this.meta?.settings.tickSize ?? 0.01;
+    return price.toFixed(tickDecimals(tick));
+  }
+
+  private quoteAround(last: number): { bid: number; ask: number } {
+    const tick = this.meta?.settings.tickSize ?? 0.01;
+    const spread = Math.max(1, getSettings().spreadTicks);
+    const down = Math.floor(spread / 2);
+    const up = spread - down;
+    let bid = roundToTick(last - down * tick, tick);
+    let ask = roundToTick(last + up * tick, tick);
+    if (bid <= 0) bid = tick;
+    if (ask <= bid) ask = roundToTick(bid + tick, tick);
+    return { bid, ask };
+  }
+
+  private openChartMenu(pane: ChartPane, hit: ChartContextHit): void {
+    this.closeBarMenu();
+    if (this.intro || this.drawMode !== null) return;
+    const items = this.menuFor(pane, hit);
+    if (!items.length) return;
+    openContextMenu(hit.clientX, hit.clientY, items);
+  }
+
+  private menuFor(pane: ChartPane, hit: ChartContextHit): ContextMenuItem[] {
+    if (hit.zone === 'drawing' && hit.drawingId) return this.drawingMenu(hit.drawingId);
+    if (hit.zone === 'order' && hit.orderId !== undefined) return this.orderMenu(hit.orderId);
+    if (hit.zone === 'position') return this.positionMenu();
+    if (hit.zone === 'price') return this.priceAxisMenu(pane);
+    if (hit.zone === 'time') return this.timeAxisMenu();
+    return this.plotMenu(pane, hit);
+  }
+
+  private plotMenu(pane: ChartPane, hit: ChartContextHit): ContextMenuItem[] {
+    const last = this.state?.trading.lastClose;
+    const tick = this.meta?.settings.tickSize ?? 0.01;
+    const price = hit.price === null ? null : roundToTick(hit.price, tick);
+    const below = price !== null && last !== undefined && price < last;
+    const above = price !== null && last !== undefined && price > last;
+    const px = price === null ? '' : this.pxText(price);
+    const place = (side: Side, type: OrderType) => {
+      if (!this.side || price === null) return;
+      void this.placeOrder(this.side.orderAt(side, type, price));
+    };
+    const item = (
+      id: string,
+      label: string,
+      onSelect: () => void,
+      extra: Partial<ContextMenuItem> = {},
+    ): ContextMenuItem => ({ id, label, onSelect, ...extra });
+    return [
+      item('buy-limit', t('v1.ctxBuyLimit', { price: px }), () => place('buy', 'limit'), {
+        disabled: !below,
+      }),
+      item('sell-stop', t('v1.ctxSellStop', { price: px }), () => place('sell', 'stop'), {
+        disabled: !below,
+      }),
+      item('sell-limit', t('v1.ctxSellLimit', { price: px }), () => place('sell', 'limit'), {
+        disabled: !above,
+      }),
+      item('buy-stop', t('v1.ctxBuyStop', { price: px }), () => place('buy', 'stop'), {
+        disabled: !above,
+      }),
+      item('hline', t('v1.ctxHline', { price: px }), () => this.addHline(price), {
+        disabled: price === null,
+      }),
+      item(
+        'replay',
+        t('pr.replayHere'),
+        () => {
+          if (hit.time !== null) void this.replayFromBar(hit.time, pane.tf);
+        },
+        { testid: 'replay-from-here', disabled: this.blindHidden || hit.time === null },
+      ),
+      item('jump', t('v1.ctxJump'), () => this.focusJump(), { disabled: this.blindHidden }),
+      { id: 'sep1', separator: true },
+      item('indicators', t('v1.ctxIndicators'), () => {
+        pane.cell.querySelector<HTMLButtonElement>('[data-testid=indicators-toggle]')?.click();
+      }),
+      item('split', t('v1.ctxSplit'), () => this.toggleSplit()),
+      item('magnet', t('v1.ctxMagnet'), () => {
+        const s = getSettings();
+        saveSettings({ ...s, magnet: !s.magnet });
+      }),
+      item(
+        'drawings',
+        t(this.concealDrawings ? 'v1.ctxShowDrawings' : 'v1.ctxHideDrawings'),
+        () => {
+          this.concealDrawings = !this.concealDrawings;
+          this.renderDrawings();
+        },
+      ),
+      item('reset-view', t('v1.ctxResetView'), () => {
+        for (const p of this.panes) {
+          p.chart.resetPriceScale();
+          p.chart.showRecent(150);
+        }
+      }),
+    ];
+  }
+
+  private positionMenu(): ContextMenuItem[] {
+    const open = !!this.state?.trading.position;
+    return [
+      {
+        id: 'breakeven',
+        label: t('v1.ctxBreakeven'),
+        disabled: !open,
+        onSelect: () => void this.moveStopToBreakeven(),
+      },
+      {
+        id: 'partial',
+        label: t('v1.ctxPartial'),
+        disabled: !open,
+        onSelect: () => void this.partialClose(0.5),
+      },
+      {
+        id: 'reverse',
+        label: t('v1.ctxReverse'),
+        disabled: !open,
+        onSelect: () => void this.reversePosition(),
+      },
+      {
+        id: 'flatten',
+        label: t('pr.flatten'),
+        shortcut: 'F',
+        disabled:
+          !this.state?.trading.position &&
+          !(this.state && workingOrders(this.state.trading).length),
+        onSelect: () => void this.flattenAll(),
+      },
+    ];
+  }
+
+  private orderMenu(orderId: number): ContextMenuItem[] {
+    return [
+      {
+        id: 'edit-order',
+        label: t('v1.ctxEditOrder'),
+        onSelect: () => this.side?.openModify(orderId),
+      },
+      {
+        id: 'cancel-order',
+        label: t('v1.ctxCancelOrder'),
+        danger: true,
+        onSelect: () => void this.cancelWorking(orderId),
+      },
+      { id: 'sep-pos', separator: true },
+      ...this.positionMenu(),
+    ];
+  }
+
+  private drawingMenu(id: string): ContextMenuItem[] {
+    const d = this.drawings.find((x) => x.id === id);
+    if (!d) return [];
+    const style = this.flags.style?.[id] ?? {};
+    const colors = ['#2962ff', '#089981', '#f23645', '#ff9800', '#9c27b0', '#787b86'];
+    const apply = (patch: DrawingStyle) => this.setDrawingStyle(id, patch);
+    const locked = this.flags.locked.includes(id);
+    const hidden = this.flags.hidden.includes(id);
+    return [
+      {
+        id: 'style',
+        label: t('pr.textStyle'),
+        swatches: {
+          colors,
+          color: style.color ?? d.color ?? '#2962ff',
+          width: style.width ?? 2,
+          dashed: !!style.dashed,
+          onColor: (color) => apply({ color }),
+          onWidth: (width) => apply({ width }),
+          onDashed: (dashed) => apply({ dashed }),
+        },
+      },
+      { id: 'sep-style', separator: true },
+      {
+        id: 'lock',
+        label: t(locked ? 'v1.ctxUnlock' : 'v1.ctxLock'),
+        onSelect: () => this.toggleFlag('locked', id),
+      },
+      {
+        id: 'hide',
+        label: t(hidden ? 'v1.ctxShow' : 'v1.ctxHide'),
+        onSelect: () => this.toggleFlag('hidden', id),
+      },
+      { id: 'clone', label: t('v1.ctxClone'), onSelect: () => void this.cloneDrawing(id) },
+      {
+        id: 'delete',
+        label: t('lib.delete'),
+        danger: true,
+        onSelect: () => this.deleteDrawing(id),
+      },
+    ];
+  }
+
+  private priceAxisMenu(pane: ChartPane): ContextMenuItem[] {
+    return [
+      {
+        id: 'auto-scale',
+        label: t('v1.ctxAutoScale'),
+        onSelect: () => pane.chart.toggleAutoScale(),
+      },
+      {
+        id: 'reset-price',
+        label: t('v1.ctxResetPrice'),
+        onSelect: () => pane.chart.resetPriceScale(),
+      },
+      {
+        id: 'bid-ask',
+        label: t('v1.ctxBidAsk'),
+        onSelect: () => {
+          const s = getSettings();
+          saveSettings({ ...s, showBidAsk: !s.showBidAsk });
+          this.decorate();
+        },
+      },
+      {
+        id: 'countdown',
+        label: t('v1.ctxCountdown'),
+        onSelect: () => {
+          const s = getSettings();
+          saveSettings({ ...s, showBarCountdown: !s.showBarCountdown });
+          this.paintCountdown();
+        },
+      },
+    ];
+  }
+
+  private timeAxisMenu(): ContextMenuItem[] {
+    return [
+      {
+        id: 'latest',
+        label: t('v1.ctxLatest'),
+        onSelect: () => {
+          for (const p of this.panes) p.chart.scrollToEnd();
+        },
+      },
+      {
+        id: 'jump-time',
+        label: t('v1.ctxJump'),
+        onSelect: () => this.focusJump(),
+        disabled: this.blindHidden,
+      },
+      {
+        id: 'reset-time',
+        label: t('v1.ctxResetTime'),
+        onSelect: () => {
+          for (const p of this.panes) p.chart.resetTimeScale();
+        },
+      },
+      { id: 'checkpoint', label: t('v1.checkpoint'), onSelect: () => this.addCheckpoint() },
+      { id: 'live-sim', label: t('v1.ctxLiveSim'), onSelect: () => this.setLiveSim(!this.liveSim) },
+    ];
+  }
+
+  private focusJump(): void {
+    const input = this.els.jumpInput as HTMLInputElement | undefined;
+    if (!input || input.hidden) return;
+    input.focus();
+    input.scrollIntoView({ block: 'nearest' });
+  }
+
+  private addHline(price: number | null): void {
+    if (price === null) return;
+    const id = `d${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+    void this.saveDrawings([...this.drawings, { kind: 'hline', id, price }]);
+  }
+
+  private toggleFlag(key: 'hidden' | 'locked', id: string): void {
+    if (!this.meta) return;
+    const set = new Set(this.flags[key]);
+    if (set.has(id)) set.delete(id);
+    else set.add(id);
+    this.flags = { ...this.flags, [key]: [...set] };
+    writeDrawingFlags(this.meta.id, this.flags);
+    this.renderDrawings();
+  }
+
+  private setDrawingStyle(id: string, patch: DrawingStyle): void {
+    if (!this.meta) return;
+    const prev = this.flags.style?.[id] ?? {};
+    this.flags = {
+      ...this.flags,
+      style: { ...this.flags.style, [id]: { ...prev, ...patch } },
+    };
+    writeDrawingFlags(this.meta.id, this.flags);
+    this.renderDrawings();
+  }
+
+  private async cloneDrawing(id: string): Promise<void> {
+    const src = this.drawings.find((d) => d.id === id);
+    if (!src) return;
+    const nid = `d${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+    const { width: _w, dashed: _d, ...clean } = src;
+    void _w;
+    void _d;
+    if (this.flags.style?.[id] && this.meta) {
+      this.flags = {
+        ...this.flags,
+        style: { ...this.flags.style, [nid]: { ...this.flags.style[id] } },
+      };
+      writeDrawingFlags(this.meta.id, this.flags);
+    }
+    await this.saveDrawings([...this.drawings, { ...clean, id: nid }]);
+  }
+
+  async partialClose(fraction: number): Promise<void> {
+    const pos = this.state?.trading.position;
+    if (!pos) return toast(t('v1.ctxNoPos'));
+    const abs = Math.abs(pos.qty);
+    const qty = Math.floor(abs * fraction);
+    if (qty < 1) return toast(t('v1.ctxPartialSmall'));
+    const side: Side = pos.qty > 0 ? 'sell' : 'buy';
+    await this.placeOrder({ side, type: 'market', qty });
+  }
+
+  async reversePosition(): Promise<void> {
+    const pos = this.state?.trading.position;
+    if (!pos || !this.side) return toast(t('v1.ctxNoPos'));
+    const side: Side = pos.qty > 0 ? 'sell' : 'buy';
+    const req = this.side.orderAt(side, 'market', null);
+    await this.placeOrder({ ...req, qty: Math.abs(pos.qty) * 2 });
+  }
+
+  async moveStopToBreakeven(): Promise<void> {
+    if (!this.meta || !this.state) return;
+    const tr = this.state.trading;
+    const stop = protectiveStop(tr);
+    const pos = tr.position;
+    if (!stop || !pos || stop.price === null) return toast(t('v1.ctxNoStop'));
+    const tick = this.meta.settings.tickSize;
+    const dir = pos.qty > 0 ? 1 : -1;
+    const be = roundToTick(pos.avgPrice + dir * getSettings().breakEvenOffset * tick, tick);
+    if (dir > 0 ? be >= tr.lastClose : be <= tr.lastClose) return toast(t('v1.ctxBeNow'));
+    try {
+      await this.modifyOrderPrice(stop.id, be);
+    } catch {
+      /* toast already shown */
+    }
   }
 
   private checkpointList: HTMLElement | undefined;
@@ -2216,6 +2559,113 @@ export class PracticeView {
   }
 
   // ---------------------------------------------------------------- render
+  private buildQuickTrade(): HTMLElement {
+    const sell = el(
+      'button',
+      { type: 'button', class: 'qt-sell', 'data-testid': 'qt-sell' },
+      t('v1.qtSell'),
+    );
+    const buy = el(
+      'button',
+      { type: 'button', class: 'qt-buy', 'data-testid': 'qt-buy' },
+      t('v1.qtBuy'),
+    );
+    const dec = el(
+      'button',
+      { type: 'button', class: 'qt-step', 'data-testid': 'qt-qty-dec' },
+      '−',
+    );
+    const inc = el(
+      'button',
+      { type: 'button', class: 'qt-step', 'data-testid': 'qt-qty-inc' },
+      '+',
+    );
+    const qty = el('input', {
+      type: 'number',
+      min: '1',
+      max: '10000',
+      step: '1',
+      value: '1',
+      class: 'qt-qty num',
+      'data-testid': 'qt-qty',
+      'aria-label': t('pr.qty'),
+    });
+    const spread = el('span', { class: 'qt-spread num', 'data-testid': 'qt-spread' }, '1t');
+    const pos = el('div', { class: 'qt-pos', 'data-testid': 'qt-pos', hidden: '' });
+    const act = (id: string, label: string, fn: () => void) => {
+      const b = el('button', { type: 'button', 'data-testid': id }, label);
+      b.addEventListener('click', fn);
+      return b;
+    };
+    pos.append(
+      act('qt-be', 'BE', () => void this.moveStopToBreakeven()),
+      act('qt-half', '50%', () => void this.partialClose(0.5)),
+      act('qt-rev', 'REV', () => void this.reversePosition()),
+      act('qt-flat', 'Flat', () => void this.flattenAll()),
+    );
+    sell.addEventListener('click', () => {
+      if (!this.side) return;
+      this.side.setQty(Number(qty.value) || 1);
+      void this.side.submit('sell');
+    });
+    buy.addEventListener('click', () => {
+      if (!this.side) return;
+      this.side.setQty(Number(qty.value) || 1);
+      void this.side.submit('buy');
+    });
+    const syncQty = (n: number) => {
+      qty.value = String(Math.max(1, n));
+      this.side?.setQty(Number(qty.value));
+    };
+    dec.addEventListener('click', () => syncQty((Number(qty.value) || 1) - 1));
+    inc.addEventListener('click', () => syncQty((Number(qty.value) || 1) + 1));
+    qty.addEventListener('change', () => syncQty(Number(qty.value) || 1));
+    return el(
+      'div',
+      { class: 'quick-trade', 'data-testid': 'quick-trade' },
+      sell,
+      spread,
+      dec,
+      qty,
+      inc,
+      buy,
+      pos,
+    );
+  }
+
+  private paintQuickTrade(last: number): void {
+    const root = this.quickTrade;
+    if (!root || !this.meta) return;
+    const { bid, ask } = this.quoteAround(last);
+    const sell = root.querySelector<HTMLButtonElement>('[data-testid=qt-sell]');
+    const buy = root.querySelector<HTMLButtonElement>('[data-testid=qt-buy]');
+    const spread = root.querySelector('[data-testid=qt-spread]');
+    if (sell) sell.textContent = `${t('v1.qtSell')} ${this.pxText(bid)}`;
+    if (buy) buy.textContent = `${t('v1.qtBuy')} ${this.pxText(ask)}`;
+    if (spread) spread.textContent = `${getSettings().spreadTicks}t`;
+    const pos = this.state?.trading.position;
+    const box = root.querySelector<HTMLElement>('[data-testid=qt-pos]');
+    if (box) box.hidden = !pos;
+    const qty = root.querySelector<HTMLInputElement>('[data-testid=qt-qty]');
+    if (qty && document.activeElement !== qty && this.side)
+      qty.value = String(this.side.qtyValue());
+  }
+
+  private paintCountdown(): void {
+    if (!getSettings().showBarCountdown || !this.meta || !this.panes[0]) {
+      for (const p of this.panes) p.chart.setCountdown(null);
+      return;
+    }
+    const tf = this.panes[0].tf;
+    const start = bucketStart(this.cursorTime, tf, this.aggOpts());
+    let left = start + tf - this.cursorTime;
+    if (left <= 0) left = tf;
+    const m = Math.floor(left / 60);
+    const s = left % 60;
+    const text = `${m}:${String(s).padStart(2, '0')}`;
+    for (const p of this.panes) p.chart.setCountdown(text);
+  }
+
   protected decorate(): void {
     if (!this.state || !this.meta) return;
     const theme = readTheme();
@@ -2237,26 +2687,53 @@ export class PracticeView {
         price: tr.position.avgPrice,
         color: theme.text,
         title: `${tr.position.qty > 0 ? '+' : ''}${tr.position.qty}`,
+        role: 'position',
+        axisLabel: false,
       });
     }
-    // Ghost bracket: where the ticket's stop / target would go for a buy (flat only).
-    const ghost = getSettings().previewBracket && !tr.position ? this.side?.previewBracket() : null;
-    if (ghost) {
-      if (ghost.stopLoss !== null)
-        lines.push({
-          price: ghost.stopLoss,
-          color: withAlpha(theme.down, 0.55),
-          title: 'SL?',
-          dashed: true,
-        });
-      if (ghost.takeProfit !== null)
-        lines.push({
-          price: ghost.takeProfit,
-          color: withAlpha(theme.up, 0.55),
-          title: 'TP?',
-          dashed: true,
-        });
+    const prefs = getSettings();
+    if (prefs.showBidAsk) {
+      const { bid, ask } = this.quoteAround(tr.lastClose);
+      lines.push(
+        {
+          price: bid,
+          color: withAlpha('#2962ff', 0.85),
+          title: 'Bid',
+          role: 'bid',
+          axisLabel: false,
+          lineWidth: 1,
+        },
+        {
+          price: ask,
+          color: withAlpha('#f23645', 0.85),
+          title: 'Ask',
+          role: 'ask',
+          axisLabel: false,
+          lineWidth: 1,
+        },
+      );
     }
+    // Ghost brackets for both directions (flat only).
+    const ghost = prefs.previewBracket && !tr.position ? this.side?.previewBracket() : null;
+    if (ghost) {
+      const pushGhost = (price: number | null, color: string, title: string) => {
+        if (price === null) return;
+        lines.push({
+          price,
+          color: withAlpha(color, 0.45),
+          title,
+          dashed: true,
+          role: 'ghost',
+          axisLabel: false,
+        });
+      };
+      pushGhost(ghost.buy.stopLoss, theme.down, 'B SL?');
+      pushGhost(ghost.buy.takeProfit, theme.up, 'B TP?');
+      pushGhost(ghost.sell.stopLoss, theme.down, 'S SL?');
+      pushGhost(ghost.sell.takeProfit, theme.up, 'S TP?');
+    }
+    this.paintQuickTrade(tr.lastClose);
+    this.paintCountdown();
     for (const p of this.panes) {
       const markers: MarkerSpec[] = tr.fills.map((f) => ({
         time: this.snap(p, f.time),

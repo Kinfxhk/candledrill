@@ -113,7 +113,7 @@ export function readTheme(): ChartTheme {
   const user = getSettings();
   return {
     background: v('--chart-bg') || v('--bg'),
-    text: v('--muted'),
+    text: v('--text') || v('--muted'),
     grid: user.grid ? v('--grid') || v('--panel-2') : 'rgba(0,0,0,0)',
     border: v('--border'),
     up: user.upColor || v('--up'),
@@ -137,9 +137,12 @@ export interface PriceLineSpec {
   /** If set, the line gets a draggable handle on the price scale. */
   orderId?: number;
   /** Protective orders get a labeled marker on the plot. Entry keeps the scale handle. */
-  role?: 'entry' | 'stop-loss' | 'take-profit' | 'flatten';
+  role?: 'entry' | 'stop-loss' | 'take-profit' | 'flatten' | 'position' | 'bid' | 'ask' | 'ghost';
   /** Price the marker's tick distance is measured from (last close). */
   reference?: number;
+  /** Hide the axis price tag (bid/ask and ghost brackets). */
+  axisLabel?: boolean;
+  lineWidth?: number;
 }
 
 /** Live label on a stop or target marker: side of the book and distance in ticks. */
@@ -165,7 +168,7 @@ export interface MarkerSpec {
   text: string;
 }
 
-export type Drawing =
+type DrawingShape =
   | { kind: 'hline'; id: string; price: number; color?: string }
   | { kind: 'tline'; id: string; t1: number; p1: number; t2: number; p2: number; color?: string }
   | { kind: 'ray'; id: string; t1: number; p1: number; t2: number; p2: number; color?: string }
@@ -206,6 +209,9 @@ export type Drawing =
     }
   | { kind: 'arrow'; id: string; t1: number; p1: number; t2: number; p2: number; color?: string }
   | { kind: 'freehand'; id: string; points: { t: number; p: number }[]; color?: string };
+
+/** Optional stroke style. Stored in browser drawing flags, not the session file. */
+export type Drawing = DrawingShape & { width?: 1 | 2 | 3; dashed?: boolean };
 
 /**
  * Keep a long/short R tool consistent while dragging: the stop stays on the losing side
@@ -271,6 +277,17 @@ export interface ChartClick {
   price: number | null;
 }
 
+export interface ChartContextHit {
+  zone: 'plot' | 'price' | 'time' | 'drawing' | 'order' | 'position';
+  time: number | null;
+  price: number | null;
+  clientX: number;
+  clientY: number;
+  drawingId?: string;
+  orderId?: number;
+  orderRole?: string;
+}
+
 /** OHLC legend in the active language. Same numbers, new labels, after a locale change. */
 export function ohlcLegendText(
   bar: { open: number; high: number; low: number; close: number },
@@ -324,7 +341,7 @@ export class PriceChart {
     label: SVGTextElement | null;
   } | null = null;
   private barContextTimer: ReturnType<typeof setTimeout> | undefined;
-  private barHoldStart: { x: number; y: number } | null = null;
+  private barHoldStart: { x: number; y: number; target: Element | null } | null = null;
   /** A long-press opened the bar menu; the click that follows must not set the ticket. */
   private swallowClick = false;
   // Indicators
@@ -419,10 +436,17 @@ export class PriceChart {
     });
     this.overlay = svg('svg', { class: 'draw-overlay', 'data-testid': 'draw-overlay' });
     this.styleBar = elStyleBar();
-    container.append(this.overlay, this.styleBar, this.legend);
+    container.append(this.overlay, this.styleBar, this.legend, this.countdownEl);
   }
 
   private readonly legend: HTMLElement;
+  private readonly countdownEl: HTMLElement = (() => {
+    const n = document.createElement('div');
+    n.className = 'bar-countdown num';
+    n.dataset.testid = 'bar-countdown';
+    n.hidden = true;
+    return n;
+  })();
   private renderLegend(b: { open: number; high: number; low: number; close: number } | null): void {
     const bar = b ?? this.lastOhlc;
     this.shownOhlc = bar;
@@ -635,9 +659,9 @@ export class PriceChart {
       const pl = this.candles.createPriceLine({
         price: l.price,
         color: l.color,
-        lineWidth: 1,
+        lineWidth: (l.lineWidth ?? 1) as 1 | 2 | 3 | 4,
         lineStyle: l.dashed ? LineStyle.Dashed : LineStyle.Solid,
-        axisLabelVisible: true,
+        axisLabelVisible: l.axisLabel !== false,
         title: l.title,
       });
       if (l.orderId !== undefined) this.orderLineById.set(l.orderId, pl);
@@ -698,9 +722,9 @@ export class PriceChart {
       .map((d) =>
         this.candles.createPriceLine({
           price: d.price,
-          color: this.theme.accent,
-          lineWidth: 1,
-          lineStyle: LineStyle.Solid,
+          color: d.color ?? this.theme.accent,
+          lineWidth: (d.width ?? 1) as 1 | 2 | 3 | 4,
+          lineStyle: d.dashed ? LineStyle.Dashed : LineStyle.Solid,
           axisLabelVisible: true,
           title: '',
         }),
@@ -830,6 +854,7 @@ export class PriceChart {
       nodes.push(h);
     };
     this.drawings.forEach((d, i) => {
+      const mark = nodes.length;
       const p = pts[i]!;
       if (d.kind === 'hline') {
         handle(d, 'price', plotW - 24, p[0]!);
@@ -1078,21 +1103,48 @@ export class PriceChart {
         );
         if (this.labeler) {
           const text = this.labeler(d);
-          // Keep the label inside the plot (rough width estimate; no layout pass needed).
-          const lx = Math.max(4, Math.min(left + 4, plotW - text.length * 6.2 - 4));
+          const lx = Math.max(4, Math.min(left + 4, plotW - text.length * 6.2 - 8));
+          const ly = Math.max(16, Math.min(ys, yt) - 4);
+          const pillW = text.length * 6.2 + 10;
+          const pill = svg('rect', {
+            x: lx - 4,
+            y: ly - 12,
+            width: pillW,
+            height: 16,
+            rx: 3,
+            class: 'r-label-bg',
+            fill: withAlpha(this.theme.background, 0.86),
+            stroke: this.theme.border,
+            'stroke-width': 1,
+          });
           const label = svg('text', {
             x: lx,
-            y: Math.max(12, Math.min(ys, yt) - 4),
+            y: ly,
+            class: 'r-label',
+            fill: this.theme.text,
             'data-testid': `rlabel-${d.id}`,
           });
           label.textContent = text;
-          nodes.push(label);
+          nodes.push(pill, label);
         }
         handle(d, 'body', left + width / 2, ye, true);
         handle(d, 'entry', left, ye);
         handle(d, 'stop', left + width / 2, ys);
         handle(d, 'target', left + width / 2, yt);
         handle(d, 't2', left + width, ye);
+      }
+      const ink = this.ink(d, accent, 2);
+      for (const node of nodes.slice(mark)) {
+        if (node.classList.contains('handle') || node.classList.contains('r-label-bg')) continue;
+        const stroke = node.getAttribute('stroke');
+        if (stroke && stroke !== 'none' && stroke !== '#fff') {
+          node.setAttribute('stroke', ink.stroke);
+          if (d.width) node.setAttribute('stroke-width', String(ink['stroke-width']));
+          if (d.dashed) node.setAttribute('stroke-dasharray', ink['stroke-dasharray'] ?? '5 4');
+          node.setAttribute('data-drawing', d.id);
+          node.classList.add('drawing-hit');
+        }
+        if (node.tagName === 'text' && d.color) node.setAttribute('fill', d.color);
       }
       if (this.selected === d.id && this.deleteHandler) {
         const anchor =
@@ -1170,7 +1222,7 @@ export class PriceChart {
         continue;
       }
       const h = svg('rect', {
-        x: w - 12,
+        x: Math.max(4, plotW - 16),
         y: y - 5,
         width: 12,
         height: 10,
@@ -1419,41 +1471,92 @@ export class PriceChart {
     return clampPosition(n, this.tick);
   }
 
-  /** Right-click or a still long-press on a candle. Drawing handles are left alone. */
-  onBarContext(handler: (c: ChartClick & { clientX: number; clientY: number }) => void): void {
-    const emit = (clientX: number, clientY: number) => {
+  /** Right-click or a still long-press. Plot, price axis, time axis, drawings and orders. */
+  onBarContext(handler: (c: ChartContextHit) => void): void {
+    const emit = (clientX: number, clientY: number, target: Element | null) => {
       if (this.freehandMode) return;
       const rect = this.container.getBoundingClientRect();
       const x = clientX - rect.left;
       const y = clientY - rect.top;
+      if (x < 0 || y < 0 || x > rect.width || y > rect.height) return;
       const plotW = rect.width - this.chart.priceScale('right').width();
-      if (x < 0 || y < 0 || x > plotW || y > rect.height) return;
-      const time = this.timeAt(x);
-      if (time === null) return;
-      const price = this.candles.coordinateToPrice(y);
-      handler({ time, price: price === null ? null : Number(price), clientX, clientY });
+      const timeH = Math.max(18, this.chart.timeScale().height() || 26);
+      const time = x <= plotW ? this.timeAt(x) : this.timeAt(Math.max(0, plotW - 4));
+      const raw = this.candles.coordinateToPrice(y);
+      const price = raw === null ? null : Number(raw);
+      const base = { time, price, clientX, clientY };
+      const drawingEl = target?.closest?.('[data-drawing]');
+      const drawingId = drawingEl?.getAttribute('data-drawing');
+      if (drawingId) {
+        handler({ ...base, zone: 'drawing', drawingId });
+        return;
+      }
+      const orderEl = target?.closest?.('[data-order-id]');
+      if (orderEl && orderEl.closest('.bracket-marker, .order-handle, .order-handles')) {
+        const id = Number(orderEl.getAttribute('data-order-id'));
+        if (Number.isInteger(id)) {
+          const spec = this.orderLineSpecs.find((s) => s.orderId === id);
+          handler({
+            ...base,
+            zone: 'order',
+            orderId: id,
+            ...(spec?.role ? { orderRole: spec.role } : {}),
+            price: spec?.price ?? price,
+          });
+          return;
+        }
+      }
+      if (y > rect.height - timeH) {
+        handler({ ...base, zone: 'time' });
+        return;
+      }
+      if (x > plotW) {
+        handler({ ...base, zone: 'price' });
+        return;
+      }
+      const lineHit = this.lineAt(y);
+      if (lineHit?.orderId !== undefined) {
+        handler({
+          ...base,
+          zone: 'order',
+          orderId: lineHit.orderId,
+          ...(lineHit.role ? { orderRole: lineHit.role } : {}),
+          price: lineHit.price,
+        });
+        return;
+      }
+      if (lineHit?.role === 'position') {
+        handler({ ...base, zone: 'position', price: lineHit.price });
+        return;
+      }
+      const drawn = this.drawingAt(x, y);
+      if (drawn) {
+        handler({ ...base, zone: 'drawing', drawingId: drawn });
+        return;
+      }
+      handler({ ...base, zone: 'plot' });
     };
     this.container.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       const target = e.target as Element | null;
       if (
         target?.closest?.(
-          '.bracket-marker, .order-handle, .handle, .drawing-palette, .drawing-style-bar, .bar-menu',
+          '.drawing-palette, .drawing-style-bar, .ctx-menu, .quick-trade, .bar-menu',
         )
       )
         return;
-      emit(e.clientX, e.clientY);
+      emit(e.clientX, e.clientY, target);
     });
     this.container.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       const target = e.target as Element | null;
       if (
         target?.closest?.(
-          '.bracket-marker, .order-handle, .handle, .del, .drawing-palette, .drawing-style-bar',
+          '.bracket-marker, .order-handle, .handle, .del, .drawing-palette, .drawing-style-bar, .quick-trade, .ctx-menu',
         )
       )
         return;
-      this.barHoldStart = { x: e.clientX, y: e.clientY };
+      this.barHoldStart = { x: e.clientX, y: e.clientY, target };
       if (this.barContextTimer) clearTimeout(this.barContextTimer);
       this.barContextTimer = setTimeout(() => {
         this.barContextTimer = undefined;
@@ -1461,7 +1564,7 @@ export class PriceChart {
         this.barHoldStart = null;
         if (!held) return;
         this.swallowClick = true;
-        emit(held.x, held.y);
+        emit(held.x, held.y, held.target);
       }, 550);
     });
     this.container.addEventListener('pointermove', (e) => {
@@ -1479,6 +1582,120 @@ export class PriceChart {
     this.barHoldStart = null;
   }
 
+  private lineAt(y: number): PriceLineSpec | null {
+    let best: { spec: PriceLineSpec; dist: number } | null = null;
+    for (const spec of this.orderLineSpecs) {
+      if (spec.role === 'bid' || spec.role === 'ask' || spec.role === 'ghost') continue;
+      const ly = this.yOf(spec.price);
+      if (ly === null) continue;
+      const dist = Math.abs(ly - y);
+      if (dist > 7) continue;
+      if (!best || dist < best.dist) best = { spec, dist };
+    }
+    return best?.spec ?? null;
+  }
+
+  private drawingAt(x: number, y: number): string | null {
+    const distSeg = (x1: number, y1: number, x2: number, y2: number) => {
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const len2 = dx * dx + dy * dy || 1;
+      const t = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / len2));
+      return Math.hypot(x - (x1 + t * dx), y - (y1 + t * dy));
+    };
+    for (const d of [...this.drawings].reverse()) {
+      if (d.kind === 'hline') {
+        const yy = this.yOf(d.price);
+        if (yy !== null && Math.abs(y - yy) < 6) return d.id;
+      } else if (d.kind === 'text') {
+        const xx = this.xOf(d.t);
+        const yy = this.yOf(d.price);
+        if (xx !== null && yy !== null && Math.hypot(x - xx, y - yy) < 16) return d.id;
+      } else if (d.kind === 'freehand') {
+        for (let i = 1; i < d.points.length; i++) {
+          const a = d.points[i - 1]!;
+          const b = d.points[i]!;
+          const x1 = this.xOf(a.t);
+          const y1 = this.yOf(a.p);
+          const x2 = this.xOf(b.t);
+          const y2 = this.yOf(b.p);
+          if (
+            x1 !== null &&
+            y1 !== null &&
+            x2 !== null &&
+            y2 !== null &&
+            distSeg(x1, y1, x2, y2) < 8
+          )
+            return d.id;
+        }
+      } else if (d.kind === 'position') {
+        const x1 = this.xOf(d.t1);
+        const x2 = this.xOf(d.t2);
+        const ys = [this.yOf(d.entry), this.yOf(d.stop), this.yOf(d.target)].filter(
+          (v): v is number => v !== null,
+        );
+        if (x1 !== null && x2 !== null && ys.length) {
+          const left = Math.min(x1, x2);
+          const right = Math.max(x1, x2);
+          const top = Math.min(...ys);
+          const bot = Math.max(...ys);
+          if (x >= left - 6 && x <= right + 6 && y >= top - 6 && y <= bot + 6) return d.id;
+        }
+      } else {
+        const x1 = this.xOf(d.t1);
+        const y1 = this.yOf(d.p1);
+        const x2 = this.xOf(d.t2);
+        const y2 = this.yOf(d.p2);
+        if (x1 !== null && y1 !== null && x2 !== null && y2 !== null && distSeg(x1, y1, x2, y2) < 8)
+          return d.id;
+      }
+    }
+    return null;
+  }
+
+  /** Stroke attrs honouring per-drawing colour, width and dash. */
+  private ink(
+    d: Drawing,
+    fallback: string,
+    fallbackW: number,
+  ): { stroke: string; 'stroke-width': number; 'stroke-dasharray'?: string } {
+    const width = d.width === 1 || d.width === 2 || d.width === 3 ? d.width : fallbackW;
+    return {
+      stroke: d.color ?? fallback,
+      'stroke-width': width,
+      ...(d.dashed ? { 'stroke-dasharray': '5 4' } : {}),
+    };
+  }
+
+  setCountdown(text: string | null): void {
+    if (!text) {
+      this.countdownEl.hidden = true;
+      this.countdownEl.textContent = '';
+      return;
+    }
+    this.countdownEl.hidden = false;
+    this.countdownEl.textContent = text;
+  }
+
+  toggleAutoScale(): boolean {
+    const scale = this.chart.priceScale('right');
+    const next = !scale.options().autoScale;
+    scale.setAutoScale(next);
+    return next;
+  }
+
+  resetPriceScale(): void {
+    this.chart.priceScale('right').applyOptions({
+      autoScale: true,
+      scaleMargins: { top: 0.08, bottom: 0.22 },
+    });
+  }
+
+  resetTimeScale(): void {
+    this.chart.timeScale().applyOptions({ rightOffset: 8, barSpacing: 6 });
+    this.scrollToEnd();
+  }
+
   private coarsePointer(): boolean {
     return window.matchMedia?.('(pointer: coarse), (max-width: 899px)').matches ?? false;
   }
@@ -1492,7 +1709,7 @@ export class PriceChart {
   ): SVGGElement {
     const role = spec.role === 'take-profit' ? 'take-profit' : 'stop-loss';
     const size = bracketMarkerSize(coarse);
-    const x = Math.max(4, plotW - size.w - 6);
+    const x = Math.max(4, plotW - size.w - 22);
     const top = Math.max(2, y - size.h / 2);
     const g = svg('g', {
       class: 'bracket-marker',

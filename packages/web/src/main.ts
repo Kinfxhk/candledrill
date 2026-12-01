@@ -12,6 +12,7 @@ import {
   type DatasetRow,
 } from './api.js';
 import { applyI18n, setLang, t, type Lang } from './i18n.js';
+import { bindLongPress, openContextMenu } from './context-menu.js';
 import { initSettings, setSessionProfile } from './settings.js';
 import {
   mountBrowserNotice,
@@ -266,7 +267,7 @@ async function renderSessions(): Promise<void> {
             t(s.blind === 'hidden' ? 'lib.blindHidden' : 'lib.blindRevealed'),
           )
         : '';
-      return el(
+      const row = el(
         'tr',
         {},
         el('td', {}, s.name),
@@ -274,6 +275,32 @@ async function renderSessions(): Promise<void> {
         el('td', { class: 'muted' }, fmtTime(Date.parse(s.updatedAt) / 1000)),
         el('td', { class: 'num' }, open, ' ', del),
       );
+      const sessionMenu = (x: number, y: number) =>
+        openContextMenu(x, y, [
+          { id: 'open', label: t('v1.ctxPractice'), onSelect: () => void openSession(s.id) },
+          {
+            id: 'export',
+            label: t('v1.ctxExport'),
+            disabled: s.blind === 'hidden',
+            onSelect: () => {
+              const url = `/api/sessions/${s.id}/export/session.json`;
+              if (BROWSER_BACKEND) void downloadApi(url);
+              else {
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = '';
+                a.click();
+              }
+            },
+          },
+          { id: 'delete', label: t('lib.delete'), danger: true, onSelect: () => del.click() },
+        ]);
+      row.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        sessionMenu(e.clientX, e.clientY);
+      });
+      bindLongPress(row, sessionMenu);
+      return row;
     }),
   );
 }

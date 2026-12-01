@@ -5,36 +5,37 @@
  * Original design; colours and spacing are CandleDrill's own.
  */
 :root {
-  --bg: #0b0d10;
-  --chart-bg: #0b0d10;
-  --panel: #12151a;
-  --panel-2: #181c22;
-  --border: #232830;
-  --grid: #161a20;
-  --text: #e3e6ea;
-  --muted: #8a919c;
-  --accent: #f2a93b;
-  --accent-ink: #1b1305;
-  --up: #22b07d;
-  --down: #e5484d;
+  --bg: #131722;
+  --chart-bg: #131722;
+  --panel: #1e222d;
+  --panel-2: #2a2e39;
+  --border: #2a2e39;
+  --grid: #1e222d;
+  --text: #d1d4dc;
+  --muted: #868993;
+  --accent: #2962ff;
+  --accent-ink: #ffffff;
+  --up: #089981;
+  --down: #f23645;
   --radius: 6px;
   --tap: 32px;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
 :root[data-theme='light'] {
-  --bg: #f5f4f0;
+  --bg: #f8f9fd;
   --chart-bg: #ffffff;
   --panel: #ffffff;
-  --panel-2: #f2f1ec;
-  --border: #dcdad3;
-  --grid: #efeee9;
-  --text: #16191d;
-  /* WCAG AA (≥ 4.5:1) on both #fff and --panel-2: muted 5.9–6.7, accent 4.9–5.6. */
-  --muted: #565d67;
-  --accent: #9a5800;
-  --up: #12855c;
-  --down: #c8343a;
+  --panel-2: #f0f3fa;
+  --border: #e0e3eb;
+  --grid: #f0f3fa;
+  --text: #131722;
+  /* WCAG AA (≥ 4.5:1) on both #fff and --panel-2. */
+  --muted: #5d606b;
+  --accent: #2962ff;
+  --accent-ink: #ffffff;
+  --up: #089981;
+  --down: #f23645;
 }
 @media (pointer: coarse) {
   :root {
@@ -112,11 +113,19 @@ footer.app {
   font-size: 12px;
 }
 .toolbar .sim-note {
-  max-width: 14rem;
+  max-width: 10rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 11px;
+}
+.toolbar input[type='datetime-local'] {
+  width: 11.4rem;
+}
+.toolbar strong {
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .pnl-chip {
   padding: 3px 10px;
@@ -933,13 +942,23 @@ button.primary:hover:not(:disabled) {
 .bottom:not(.expanded) .tabpanel {
   display: none;
 }
-/* Draw button sits left of the OHLC legend, not on top of it. */
+/* Draw rail sits on the left; OHLC legend clears the floating quick-trade bar on desktop. */
 .ohlc-legend {
-  top: 36px;
-  left: 8px;
+  top: 48px;
+  left: 48px;
+}
+.chart-cell + .chart-cell .ohlc-legend {
+  top: 8px;
+  left: 48px;
+}
+@media (max-width: 899px), (max-height: 520px) {
+  .ohlc-legend {
+    top: 38px;
+    left: 8px;
+  }
 }
 .drawing-palette.collapsed {
-  top: 2px;
+  top: 6px;
 }
 /* Risk preview: one column, buy and sell as two value columns. */
 .risk-preview-wrap .risk-sides {
@@ -950,7 +969,8 @@ button.primary:hover:not(:disabled) {
   .toolbar strong {
     max-width: 22vw;
   }
-  .toolbar > .muted:not(.clock) {
+  .toolbar > .muted:not(.clock),
+  .toolbar .pill[data-testid='play-state'] {
     display: none;
   }
   .toolbar .clock {
@@ -968,24 +988,35 @@ button.primary:hover:not(:disabled) {
 
 /* Toolbar fits without scrolling: labels that duplicate a control's aria-label go,
    long names truncate, so the clock and P&L chip are always on screen. */
+.toolbar {
+  gap: 5px;
+}
+.toolbar button,
+.toolbar select {
+  padding-left: 7px;
+  padding-right: 7px;
+}
 .toolbar label > span[data-i18n='pr.jump'],
 .toolbar .speed > span[data-i18n='pr.speed'] {
   display: none;
 }
 .toolbar strong {
-  max-width: 180px;
+  max-width: 128px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .toolbar > .muted:not(.clock) {
-  max-width: 120px;
+  max-width: 92px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .toolbar input[type='datetime-local'] {
-  max-width: 190px;
+  max-width: 152px;
+}
+.toolbar .sim-note {
+  max-width: 8rem;
 }
 @media (max-width: 767px) {
   .toolbar strong {

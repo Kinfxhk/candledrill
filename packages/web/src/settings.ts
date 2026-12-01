@@ -25,6 +25,12 @@ export interface UiSettings {
   previewBracket: boolean;
   /** Drawing magnet: snap clicks and drags to the nearest open/high/low/close. */
   magnet: boolean;
+  /** Bid/ask lines around the last close. On by default (live sim and replay). */
+  showBidAsk: boolean;
+  /** Quoted spread in ticks. Bid/ask sit this many ticks apart, snapped to the grid. */
+  spreadTicks: number;
+  /** Seconds left in the current bar, drawn on the chart. */
+  showBarCountdown: boolean;
   /** Keyboard bindings: action -> key (KeyboardEvent.key, lower case). */
   keys: Record<HotkeyAction, string>;
 }
@@ -68,6 +74,9 @@ export const DEFAULT_SETTINGS: UiSettings = {
   trailTicks: null,
   previewBracket: true,
   magnet: false,
+  showBidAsk: true,
+  spreadTicks: 1,
+  showBarCountdown: false,
   keys: DEFAULT_KEYS,
 };
 
@@ -112,6 +121,18 @@ export function loadSettings(raw: string | null): UiSettings {
     previewBracket:
       typeof o.previewBracket === 'boolean' ? o.previewBracket : DEFAULT_SETTINGS.previewBracket,
     magnet: typeof o.magnet === 'boolean' ? o.magnet : DEFAULT_SETTINGS.magnet,
+    showBidAsk: typeof o.showBidAsk === 'boolean' ? o.showBidAsk : DEFAULT_SETTINGS.showBidAsk,
+    spreadTicks:
+      typeof o.spreadTicks === 'number' &&
+      Number.isInteger(o.spreadTicks) &&
+      o.spreadTicks >= 1 &&
+      o.spreadTicks <= 100
+        ? o.spreadTicks
+        : DEFAULT_SETTINGS.spreadTicks,
+    showBarCountdown:
+      typeof o.showBarCountdown === 'boolean'
+        ? o.showBarCountdown
+        : DEFAULT_SETTINGS.showBarCountdown,
     keys: loadKeys(o.keys),
   };
 }
@@ -229,9 +250,15 @@ export function setSessionProfile(
 
 /** Per-session hidden / locked drawing ids (UI state, not part of the session file). */
 export const DRAWING_FLAGS_KEY = 'candledrill.drawingFlags.v1';
+export interface DrawingStyle {
+  color?: string;
+  width?: 1 | 2 | 3;
+  dashed?: boolean;
+}
 export interface DrawingFlags {
   hidden: string[];
   locked: string[];
+  style?: Record<string, DrawingStyle>;
 }
 export function readDrawingFlags(sessionId: number): DrawingFlags {
   try {
@@ -243,6 +270,7 @@ export function readDrawingFlags(sessionId: number): DrawingFlags {
     return {
       hidden: Array.isArray(f?.hidden) ? f.hidden.filter((x) => typeof x === 'string') : [],
       locked: Array.isArray(f?.locked) ? f.locked.filter((x) => typeof x === 'string') : [],
+      ...(f?.style && typeof f.style === 'object' ? { style: f.style } : {}),
     };
   } catch {
     return { hidden: [], locked: [] };

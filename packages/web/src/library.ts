@@ -5,6 +5,7 @@ import { formingSourceSeconds, pairedPracticeTimeframe } from '@candledrill/core
 import { api, ApiError, type DatasetRow } from './api.js';
 import { PriceChart } from './chart.js';
 import { t } from './i18n.js';
+import { bindLongPress, openContextMenu } from './context-menu.js';
 import { deleteIconButton, el, fmtTime, tfLabel, toast } from './format.js';
 
 /** Practice TF plus its forming source when the dataset is an exact forming pair. */
@@ -137,6 +138,41 @@ export class LibraryView {
           ),
         );
         li.addEventListener('click', () => void this.select(d.id));
+        li.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          openContextMenu(e.clientX, e.clientY, [
+            {
+              id: 'practice',
+              label: t('v1.ctxPractice'),
+              onSelect: () => {
+                void this.select(d.id).then(() => {
+                  (this.form.elements.namedItem('name') as HTMLInputElement | null)?.focus();
+                });
+              },
+            },
+            {
+              id: 'delete',
+              label: t('lib.delete'),
+              danger: true,
+              onSelect: () => del.click(),
+            },
+          ]);
+        });
+        bindLongPress(li, (x, y) => {
+          openContextMenu(x, y, [
+            {
+              id: 'practice',
+              label: t('v1.ctxPractice'),
+              onSelect: () => void this.select(d.id),
+            },
+            {
+              id: 'delete',
+              label: t('lib.delete'),
+              danger: true,
+              onSelect: () => del.click(),
+            },
+          ]);
+        });
         li.addEventListener('keydown', (e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();

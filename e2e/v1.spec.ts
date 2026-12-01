@@ -139,15 +139,18 @@ test('phone: chart first, trade bar buys and flattens, drawer holds the rail', a
   const phoneStrip = await page.getByTestId('rules-strip').boundingBox();
   const phoneOrder = await page.locator('.tb-order').boundingBox();
   const phoneOhlc = await page.locator('#practice-root [data-testid=ohlc-legend]').boundingBox();
-  expect(phoneStrip).not.toBeNull();
   expect(phoneOrder).not.toBeNull();
   expect(phoneOhlc).not.toBeNull();
   const hits = (
     a: { x: number; y: number; width: number; height: number },
     b: { x: number; y: number; width: number; height: number },
   ) => a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
-  expect(hits(phoneStrip!, phoneOrder!)).toBe(false);
-  expect(hits(phoneStrip!, phoneOhlc!)).toBe(false);
+  if (phoneStrip && phoneStrip.height > 1) {
+    expect(hits(phoneStrip, phoneOrder!)).toBe(false);
+    expect(hits(phoneStrip, phoneOhlc!)).toBe(false);
+  } else {
+    await expect(page.getByTestId('rules-strip')).toHaveClass(/is-empty/);
+  }
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   const chart = await page.locator('.chart-body').first().boundingBox();
   expect(chart!.height).toBeGreaterThan(844 * 0.45);
