@@ -20,7 +20,7 @@ export interface BarIssue {
 export interface ValidateOptions {
   /** If given, every price must sit on this tick grid. */
   readonly tickSize?: number;
-  /** Bar length in seconds; times must be multiples of it. Default 60. */
+  /** Bar length in seconds; times must share the first bar's phase modulo it. Default 60. */
   readonly timeframeSeconds?: number;
 }
 
@@ -32,6 +32,7 @@ export function validateBars(bars: readonly Bar[], opts: ValidateOptions = {}): 
   const tf = opts.timeframeSeconds ?? 60;
   const issues: BarIssue[] = [];
   let prevTime = -Infinity;
+  let phase: number | undefined;
   bars.forEach((b, index) => {
     const nums = [b.time, b.open, b.high, b.low, b.close, b.volume];
     if (!nums.every(Number.isFinite)) {
@@ -57,7 +58,9 @@ export function validateBars(bars: readonly Bar[], opts: ValidateOptions = {}): 
         issues.push({ index, code: 'off-tick-grid', message: `price not a multiple of ${ts}` });
       }
     }
-    if (b.time % tf !== 0) {
+    const mod = ((b.time % tf) + tf) % tf;
+    if (phase === undefined) phase = mod;
+    else if (mod !== phase) {
       issues.push({ index, code: 'time-not-aligned', message: `time not aligned to ${tf}s` });
     }
     if (b.time <= prevTime) {

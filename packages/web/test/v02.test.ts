@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import { DAY_MS, loadBackup, shouldRemind } from '../src/reminder.js';
-import { clampPosition, type Drawing } from '../src/chart.js';
+import { clampPosition, toPersistableDrawing, type Drawing } from '../src/chart.js';
 
 describe('backup reminder', () => {
   const now = Date.UTC(2026, 9, 8);
@@ -67,5 +67,82 @@ describe('R tool', () => {
         },
       ),
     );
+  });
+});
+
+describe('toPersistableDrawing', () => {
+  it('always drops width/dashed and keeps color only on server-allowed kinds', () => {
+    const colorAllowed: Drawing[] = [
+      {
+        kind: 'ray',
+        id: 'r1',
+        t1: 1,
+        p1: 10,
+        t2: 2,
+        p2: 11,
+        color: '#2962ff',
+        width: 3,
+        dashed: true,
+      },
+      { kind: 'vline', id: 'v1', t1: 1, p1: 10, t2: 1, p2: 10, color: '#089981', width: 2 },
+      { kind: 'fib', id: 'f1', t1: 1, p1: 10, t2: 2, p2: 11, color: '#f23645', dashed: true },
+      { kind: 'measure', id: 'm1', t1: 1, p1: 10, t2: 2, p2: 11, color: '#ff9800', width: 1 },
+      { kind: 'channel', id: 'c1', t1: 1, p1: 10, t2: 2, p2: 11, w: 2, color: '#9c27b0', width: 2 },
+      { kind: 'arrow', id: 'a1', t1: 1, p1: 10, t2: 2, p2: 11, color: '#787b86', dashed: false },
+      {
+        kind: 'text',
+        id: 't1',
+        t: 1,
+        price: 10,
+        text: 'hi',
+        fontSize: 14,
+        color: '#2962ff',
+        width: 2,
+      },
+      {
+        kind: 'freehand',
+        id: 'fh1',
+        points: [
+          { t: 1, p: 10 },
+          { t: 2, p: 11 },
+        ],
+        color: '#089981',
+        width: 3,
+        dashed: true,
+      },
+    ];
+    for (const d of colorAllowed) {
+      const out = toPersistableDrawing(d) as Record<string, unknown>;
+      expect(out.color).toBe(d.color);
+      expect('width' in out).toBe(false);
+      expect('dashed' in out).toBe(false);
+    }
+    expect((toPersistableDrawing(colorAllowed[6]!) as { fontSize?: number }).fontSize).toBe(14);
+    expect((toPersistableDrawing(colorAllowed[4]!) as { w: number }).w).toBe(2);
+
+    const colorDisallowed: Drawing[] = [
+      { kind: 'hline', id: 'h1', price: 100, color: '#2962ff', width: 3, dashed: true },
+      { kind: 'rect', id: 'rc1', t1: 1, p1: 10, t2: 2, p2: 11, color: '#089981', width: 2 },
+      { kind: 'tline', id: 'tl1', t1: 1, p1: 10, t2: 2, p2: 11, color: '#f23645', dashed: true },
+      {
+        kind: 'position',
+        id: 'p1',
+        side: 'long',
+        t1: 1,
+        t2: 2,
+        entry: 100,
+        stop: 95,
+        target: 110,
+        color: '#ff9800',
+        width: 2,
+        dashed: true,
+      },
+    ];
+    for (const d of colorDisallowed) {
+      const out = toPersistableDrawing(d) as Record<string, unknown>;
+      expect('color' in out).toBe(false);
+      expect('width' in out).toBe(false);
+      expect('dashed' in out).toBe(false);
+    }
   });
 });

@@ -213,6 +213,28 @@ type DrawingShape =
 /** Optional stroke style. Stored in browser drawing flags, not the session file. */
 export type Drawing = DrawingShape & { width?: 1 | 2 | 3; dashed?: boolean };
 
+const COLOR_PERSISTED_KINDS = new Set<Drawing['kind']>([
+  'ray',
+  'vline',
+  'fib',
+  'measure',
+  'channel',
+  'arrow',
+  'text',
+  'freehand',
+]);
+
+/** Strip client-only style fields so drawings satisfy the server JSON schema. */
+export function toPersistableDrawing(d: Drawing): DrawingShape {
+  const { width: _w, dashed: _d, color, ...rest } = d;
+  void _w;
+  void _d;
+  if (color !== undefined && COLOR_PERSISTED_KINDS.has(d.kind)) {
+    return { ...rest, color } as DrawingShape;
+  }
+  return rest as DrawingShape;
+}
+
 /**
  * Keep a long/short R tool consistent while dragging: the stop stays on the losing side
  * and the target on the winning side of the entry, at least one tick away.

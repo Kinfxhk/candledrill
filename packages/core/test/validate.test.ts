@@ -32,8 +32,32 @@ describe('validateBars', () => {
     expect(codes([{ ...good, low: -1 }])).toContain('non-positive-price');
     expect(codes([{ ...good, volume: -1 }])).toContain('negative-volume');
     expect(codes([{ ...good, close: 10.3 }], 0.25)).toContain('off-tick-grid');
-    expect(codes([{ ...good, time: 61 }])).toContain('time-not-aligned');
+    expect(
+      codes([
+        { ...good, time: 0 },
+        { ...good, time: 61 },
+      ]),
+    ).toContain('time-not-aligned');
     expect(codes([good, good])).toContain('time-not-increasing');
     expect(codes([{ ...good, open: Number.NaN }])).toEqual(['non-finite']);
+  });
+
+  it('allows constant non-zero phase alignment and rejects mixed phases', () => {
+    const bar = (time: number): Bar => ({ ...good, time });
+    // Residue 0 still passes.
+    expect(validateBars([bar(0), bar(60), bar(120)])).toEqual([]);
+    // EST-midnight daily bars: residue 18000 mod 86400.
+    expect(validateBars([bar(18_000), bar(18_000 + 86_400)], { timeframeSeconds: 86_400 })).toEqual(
+      [],
+    );
+    // 09:30 and 10:30 hourly bars share residue 1800 mod 3600.
+    const t0930 = Date.UTC(2026, 0, 5, 9, 30) / 1000;
+    const t1030 = Date.UTC(2026, 0, 5, 10, 30) / 1000;
+    const t1000 = Date.UTC(2026, 0, 5, 10, 0) / 1000;
+    expect(validateBars([bar(t0930), bar(t1030)], { timeframeSeconds: 3600 })).toEqual([]);
+    // 09:30 mixed with 10:00 hourly fails with time-not-aligned.
+    expect(
+      validateBars([bar(t0930), bar(t1000)], { timeframeSeconds: 3600 }).map((i) => i.code),
+    ).toEqual(['time-not-aligned']);
   });
 });

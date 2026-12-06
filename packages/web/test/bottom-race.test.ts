@@ -11,6 +11,7 @@ class Element {
   attrs: Record<string, string> = {};
   className = '';
   textContent = '';
+  disabled = false;
   scrollTop = 0;
   listeners: Record<string, () => void> = {};
   constructor(private readonly root = false) {}
@@ -191,5 +192,16 @@ describe('journal response ownership', () => {
     f.bottom.render(settings, withTrades, 1);
     await flush();
     expect(find(f.panel(), 'journal-table')?.attrs['data-testid']).toBe('journal-table');
+  });
+
+  it('does not fetch journal in live sim mode and shows sim trades with read-only editor', () => {
+    const spy = vi.spyOn(sessionsApi, 'journal');
+    const root = new Element(true);
+    const bottom = new BottomPanel(root as unknown as HTMLElement, [journalTab, stats]);
+    bottom.render(settings, withTrades, 1, true);
+    expect(spy).not.toHaveBeenCalled();
+    const panel = root.children[1] as Element;
+    expect(find(panel, 'journal-table')?.attrs['data-testid']).toBe('journal-table');
+    expect(find(panel, 'note-1')?.disabled).toBe(true);
   });
 });

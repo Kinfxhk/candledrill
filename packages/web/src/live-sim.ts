@@ -57,6 +57,8 @@ export function liveSimSeed(datasetId: number, sessionId: number): number {
 
 export class LiveSim {
   state: TickSimState;
+  /** Committed source bars completed during this live-sim run. */
+  readonly bars: Bar[] = [];
   private queue: TickQueue = [];
   private seen: TickQueue = [];
   private bar: Bar | null = null;
@@ -100,7 +102,9 @@ export class LiveSim {
     this.seen.push(tick);
     this.state = stepTick(this.state, tick, costModel(settings), settings);
     if (this.queue.length > 0) return null;
-    return formingBar(this.bar.time, this.seen, this.bar.volume);
+    const completed = formingBar(this.bar.time, this.seen, this.bar.volume);
+    this.bars.push(completed);
+    return completed;
   }
 
   /** Candle built only from ticks already played. Null before the first tick of a bar. */

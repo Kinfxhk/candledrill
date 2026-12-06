@@ -39,6 +39,7 @@ import {
 import {
   PriceChart,
   readTheme,
+  toPersistableDrawing,
   withAlpha,
   type Drawing,
   type ChartContextHit,
@@ -187,6 +188,7 @@ export class PracticeView {
    * replace a newer one. The forming-candle timer is not a write.
    */
   private viewSeq = 0;
+  private drawingsSeq = 0;
   private speed = readPlaybackSpeed();
   /** Toolbar dropdown and the compact trade-bar dropdown, kept on the same value. */
   private speedSelects: HTMLSelectElement[] = [];
@@ -749,14 +751,23 @@ export class PracticeView {
   private flags: DrawingFlags = { hidden: [], locked: [] };
   private objectsList: HTMLElement | undefined;
 
-  private renderDrawings(): void {
+  private drawingHiddenSet(): Set<string> {
     const hidden = new Set(this.flags.hidden);
     if (this.concealDrawings) for (const d of this.drawings) hidden.add(d.id);
-    const locked = new Set(this.flags.locked);
-    const styled = this.drawings.map((d) => {
+    return hidden;
+  }
+
+  private styledDrawings(): Drawing[] {
+    return this.drawings.map((d) => {
       const s = this.flags.style?.[d.id];
       return s ? { ...d, ...s } : d;
     });
+  }
+
+  private renderDrawings(): void {
+    const hidden = this.drawingHiddenSet();
+    const locked = new Set(this.flags.locked);
+    const styled = this.styledDrawings();
     for (const p of this.panes) {
       p.chart.setDrawingFlags(hidden, locked);
       p.chart.setDrawings(styled, (time) => this.snap(p, time));
@@ -846,14 +857,17 @@ export class PracticeView {
   private async saveDrawings(next: Drawing[]): Promise<void> {
     if (!this.meta) return;
     const generation = this.generation;
+    const seq = ++this.drawingsSeq;
+    const payload = next.map(toPersistableDrawing);
     try {
-      const r = await sessionsApi.saveDrawings(this.meta.id, next);
-      if (generation !== this.generation) return;
+      const r = await sessionsApi.saveDrawings(this.meta.id, payload);
+      if (generation !== this.generation || seq !== this.drawingsSeq) return;
       this.drawings = r.drawings as Drawing[];
       this.renderDrawings();
     } catch (err) {
-      if (generation !== this.generation) return;
+      if (generation !== this.generation || seq !== this.drawingsSeq) return;
       toast((err as Error).message, 'error');
+      this.renderDrawings();
     }
   }
 
@@ -945,6 +959,25 @@ export class PracticeView {
     p.agg = new BarAggregator(p.tf, this.aggOpts());
     for (const b of this.bars) p.agg.push(b);
     p.chart.setBars(aggregateBars(this.bars, p.tf, this.aggOpts()));
+    if (this.liveSim && this.sim) {
+      const prefix = `${p.tf}:`;
+      const liveBars: [number, Bar][] = [];
+      for (const [k, bar] of this.priorLive) {
+        if (k.startsWith(prefix) && bar) {
+          liveBars.push([Number(k.slice(prefix.length)), bar]);
+        }
+      }
+      if (liveBars.length > 0) {
+        liveBars.sort((a, b) => a[0] - b[0]);
+        for (const [, bar] of liveBars) p.chart.updateBar(bar);
+      } else if (this.sim.bars.length > 0) {
+        for (const b of this.sim.bars) this.paintLiveBarOnPane(p, b, true);
+      }
+      if (!this.sim.idle) {
+        const forming = this.sim.forming();
+        if (forming) this.paintLiveBarOnPane(p, forming, false);
+      }
+    }
     requestAnimationFrame(() => {
       if (!this.panes.includes(p)) return;
       const trade = this.state?.trading.trades.find((t) => t.id === this.reviewingTradeId);
@@ -953,7 +986,8 @@ export class PracticeView {
         this.focusPane(p, trade);
       } else p.chart.showRecent(150);
     });
-    p.chart.setDrawings(this.drawings, (time) => this.snap(p, time));
+    p.chart.setDrawingFlags?.(this.drawingHiddenSet(), new Set(this.flags.locked));
+    p.chart.setDrawings(this.styledDrawings(), (time) => this.snap(p, time));
     this.decorate();
   }
 
@@ -963,10 +997,12 @@ export class PracticeView {
 
   private tradeViewReason(trade: Pick<Trade, 'openTime' | 'closeTime'>): MessageKey | null {
     if (this.blindHidden) return 'pr.reviewBlind';
+    const last = this.liveSim ? this.cursorTime : this.bars.at(-1)?.time;
     if (
       !this.bars.length ||
+      last === undefined ||
       trade.openTime < this.bars[0]!.time ||
-      trade.closeTime > this.bars.at(-1)!.time
+      trade.closeTime > last
     )
       return 'pr.reviewMissing';
     return null;
@@ -1114,14 +1150,17 @@ export class PracticeView {
     return generation === this.generation && seq === this.viewSeq;
   }
 
-  private async mutate(fn: () => Promise<SessionViewDto>): Promise<void> {
+  private async mutate(
+    fn: () => Promise<SessionViewDto>,
+    opts: { rethrow?: boolean; undo?: boolean } = {},
+  ): Promise<void> {
     const generation = this.generation;
     const seq = this.claimView();
     const before = this.state;
     try {
       const view = await fn();
       if (!this.viewCurrent(seq, generation)) return;
-      if (before && !this.blindHidden) {
+      if (opts.undo !== false && before && !this.blindHidden) {
         // During Play, automatic changes (stop management) fold into the one undo
         // point taken when Play started, so Back undoes the whole run.
         if (!this.playing) {
@@ -1133,6 +1172,7 @@ export class PracticeView {
     } catch (err) {
       if (generation !== this.generation) return;
       toast((err as Error).message, 'error');
+      if (opts.rethrow) throw err;
     }
   }
 
@@ -1182,6 +1222,7 @@ export class PracticeView {
   }
 
   private async modifyOrderPrice(orderId: number, price: number): Promise<void> {
+    this.flushPresent();
     if (!this.meta || !this.state) throw new Error('no session');
     if (this.liveSim && this.sim) {
       try {
@@ -1193,32 +1234,36 @@ export class PracticeView {
       }
       return;
     }
+    if (this.inFlight) {
+      toast(t('pr.busy'));
+      throw new Error(t('pr.busy'));
+    }
     const o = workingOrders(this.state.trading).find((x) => x.id === orderId);
     if (!o) throw new Error('order not found');
     const change: OrderChange = o.role === 'entry' ? { price } : { price };
-    const generation = this.generation;
-    const seq = this.claimView();
-    try {
-      const view = await sessionsApi.modifyOrder(this.meta.id, orderId, change);
-      if (!this.viewCurrent(seq, generation)) return;
-      this.applyView(view);
-    } catch (err) {
-      if (generation !== this.generation) throw err;
-      toast((err as Error).message, 'error');
-      throw err;
-    }
+    await this.mutate(() => sessionsApi.modifyOrder(this.meta!.id, orderId, change), {
+      rethrow: true,
+    });
   }
 
   /** Auto break-even / trailing stop: tighten the protective stop after a bar close. */
-  private async manageStop(): Promise<void> {
+  private async manageStop(recordUndo = true): Promise<void> {
     const st = getSettings();
     if ((st.breakEvenTicks === null && st.trailTicks === null) || !this.meta || !this.state) return;
     const tr = this.state.trading;
     const stop = protectiveStop(tr);
     if (!stop || !tr.position || !tr.openTrade) return;
     const side = tr.position.qty > 0 ? 'long' : 'short';
-    // Best close since the position opened, from revealed bars only.
+    // Best close since the position opened, from revealed bars (plus committed sim bars when live).
     let best = tr.position.avgPrice;
+    if (this.liveSim && this.sim) {
+      for (let i = this.sim.bars.length - 1; i >= 0; i--) {
+        const b = this.sim.bars[i]!;
+        if (b.time + this.baseTf <= tr.openTrade.openTime) break;
+        const c = b.close;
+        best = side === 'long' ? Math.max(best, c) : Math.min(best, c);
+      }
+    }
     for (let i = this.bars.length - 1; i >= 0 && this.bars[i]!.time >= tr.openTrade.openTime; i--) {
       const c = this.bars[i]!.close;
       best = side === 'long' ? Math.max(best, c) : Math.min(best, c);
@@ -1243,7 +1288,9 @@ export class PracticeView {
       this.syncLive(false);
       return;
     }
-    await this.mutate(() => sessionsApi.modifyOrder(this.meta!.id, stop.id, { price: want }));
+    await this.mutate(() => sessionsApi.modifyOrder(this.meta!.id, stop.id, { price: want }), {
+      undo: recordUndo,
+    });
   }
 
   // ---------------------------------------------------------------- rewind / save points
@@ -2000,6 +2047,7 @@ export class PracticeView {
 
   // ---------------------------------------------------------------- state
   private applyView(view: SessionViewDto): void {
+    if (view.session) this.meta = view.session;
     if (view.state.status !== 'active' && this.state?.status !== view.state.status) this.pause();
     this.state = view.state;
     this.cursorTime = view.cursorTime;
@@ -2053,7 +2101,8 @@ export class PracticeView {
   }
 
   async step(count: number): Promise<void> {
-    if (!this.meta || this.inFlight || this.presentTimer) return;
+    if (!this.meta || this.inFlight) return;
+    this.flushPresent();
     const generation = this.generation;
     this.inFlight = true;
     const before = this.state;
@@ -2070,7 +2119,7 @@ export class PracticeView {
       if (generation !== this.generation) return;
       this.presentChart(r.revealed);
       if (r.revealed.length > 0) {
-        await this.manageStop();
+        await this.manageStop(false);
       }
       if (generation !== this.generation) return;
       if (r.state.status === 'finished') this.pause();
@@ -2395,6 +2444,7 @@ export class PracticeView {
     if (!this.liveSim) return;
     this.pause();
     this.liveSim = false;
+    this.sim?.bars.splice(0);
     this.sim = null;
     this.simBuffer = [];
     this.priorLive.clear();
@@ -2446,35 +2496,38 @@ export class PracticeView {
     }
   }
 
-  private paintLiveBar(source: Bar, commit: boolean): void {
+  private paintLiveBarOnPane(p: ChartPane, source: Bar, commit: boolean): void {
     if (!this.meta) return;
     const opts = this.aggOpts();
-    for (const p of this.panes) {
-      const bucket = bucketStart(source.time, p.tf, opts);
-      const key = `${p.tf}:${bucket}`;
-      let prior = this.priorLive.get(key);
-      if (prior === undefined) {
-        prior =
-          aggregateBars(
-            this.bars.filter((b) => bucketStart(b.time, p.tf, opts) === bucket),
-            p.tf,
-            opts,
-          ).at(-1) ?? null;
-        this.priorLive.set(key, prior);
-      }
-      const merged: Bar = !prior
-        ? { ...source, time: bucket }
-        : {
-            time: bucket,
-            open: prior.open,
-            high: Math.max(prior.high, source.high),
-            low: Math.min(prior.low, source.low),
-            close: source.close,
-            volume: prior.volume + source.volume,
-          };
-      p.chart.updateBar(merged);
-      if (commit) this.priorLive.set(key, merged);
+    const bucket = bucketStart(source.time, p.tf, opts);
+    const key = `${p.tf}:${bucket}`;
+    let prior = this.priorLive.get(key);
+    if (prior === undefined) {
+      prior =
+        aggregateBars(
+          this.bars.filter((b) => bucketStart(b.time, p.tf, opts) === bucket),
+          p.tf,
+          opts,
+        ).at(-1) ?? null;
+      this.priorLive.set(key, prior);
     }
+    const merged: Bar = !prior
+      ? { ...source, time: bucket }
+      : {
+          time: bucket,
+          open: prior.open,
+          high: Math.max(prior.high, source.high),
+          low: Math.min(prior.low, source.low),
+          close: source.close,
+          volume: prior.volume + source.volume,
+        };
+    p.chart.updateBar(merged);
+    if (commit) this.priorLive.set(key, merged);
+  }
+
+  private paintLiveBar(source: Bar, commit: boolean): void {
+    if (!this.meta) return;
+    for (const p of this.panes) this.paintLiveBarOnPane(p, source, commit);
   }
 
   private syncLive(paint: boolean): void {
@@ -2482,7 +2535,7 @@ export class PracticeView {
     this.state = this.sim.state;
     const time = this.sim.lastTime;
     if (time !== undefined) this.cursorTime = time;
-    if (paint) {
+    if (paint && !this.sim.idle) {
       const forming = this.sim.forming();
       if (forming) this.paintLiveBar(forming, false);
     }
@@ -2555,7 +2608,9 @@ export class PracticeView {
       return;
     }
     if (!this.meta) return;
-    await this.mutate(() => sessionsApi.modifyOrder(this.meta!.id, orderId, change));
+    await this.mutate(() => sessionsApi.modifyOrder(this.meta!.id, orderId, change), {
+      rethrow: true,
+    });
   }
 
   // ---------------------------------------------------------------- render
@@ -2771,17 +2826,23 @@ export class PracticeView {
         sign: blind.priceOffset >= 0 ? '+' : '−',
         offset: String(Math.abs(blind.priceOffset)),
       });
-      this.els.reveal!.hidden = true;
-    } else rb.hidden = true;
-    const ji = this.els.jumpInput as HTMLInputElement;
+      if (this.els.reveal) this.els.reveal.hidden = true;
+    } else {
+      rb.hidden = true;
+      if (this.els.reveal) this.els.reveal.hidden = !this.blindHidden;
+    }
+    if (this.els.jumpLabel) this.els.jumpLabel.hidden = this.blindHidden;
+    if (this.els.jumpBtn) this.els.jumpBtn.hidden = this.blindHidden;
+    const ji = this.els.jumpInput as HTMLInputElement | undefined;
     // Leave a focused field alone so a past time can be submitted as "replay from here".
     if (
+      ji &&
       document.activeElement !== ji &&
       (!ji.value || fromLocalInput(ji.value, off) <= this.cursorTime)
     )
       ji.value = toLocalInput(this.cursorTime + 3600, off);
     this.els.summary?.setAttribute('aria-label', t('summary.title'));
-    this.summary?.update(this.meta.settings, this.state, this.meta.id);
+    this.summary?.update(this.meta.settings, this.state, this.meta.id, this.liveSim);
     const st = this.state.status;
     const banner = this.els.banner!;
     banner.className = `status-banner ${st === 'active' ? '' : `show ${st}`}`;
@@ -2794,9 +2855,9 @@ export class PracticeView {
             ? t('st.finished')
             : '';
     const ended = st === 'finished';
-    (this.els.step as HTMLButtonElement).disabled = ended;
-    (this.els.step10 as HTMLButtonElement).disabled = ended;
-    (this.els.play as HTMLButtonElement).disabled = ended;
+    if (this.els.step) (this.els.step as HTMLButtonElement).disabled = ended;
+    if (this.els.step10) (this.els.step10 as HTMLButtonElement).disabled = ended;
+    if (this.els.play) (this.els.play as HTMLButtonElement).disabled = ended;
     this.renderReviewControls();
     this.renderDrawings();
     // Ticket first: the chart's bracket preview reads the ticket's current last close.
@@ -2819,7 +2880,7 @@ export class PracticeView {
     this.renderSimChrome();
     const cp = this.els.saveCp as HTMLButtonElement | undefined;
     if (cp) cp.hidden = this.blindHidden;
-    this.bottom?.render(this.meta.settings, this.state, this.meta.id);
+    this.bottom?.render(this.meta.settings, this.state, this.meta.id, this.liveSim);
     for (const p of this.panes) p.chart.refreshLegend();
     this.onChanged();
   }

@@ -3,7 +3,7 @@
 // the same calls: same fills, same trades, same rule outcome. This replays one scripted practice
 // session against both and compares the engine state after every call.
 import 'fake-indexeddb/auto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../../server/src/app.js';
 import { openDatabase, type Db } from '../../server/src/db.js';
@@ -301,6 +301,105 @@ describe('browser backend parity with the local server', () => {
     };
     const newB = list.sessions.find((x) => x.name === 'b')!.id;
     expect(store).toEqual({ [String(newB)]: { name: 'rules for b' } });
+  });
+
+  it('rejects malformed backup (datasets: [null]) and dangling datasetId with 400 without wiping', async () => {
+    let profiles: Record<string, unknown> = {};
+    const lb = new LocalBackend('test', NOW, {
+      read: () => profiles,
+      write: (m) => (profiles = m),
+    });
+    backends.push(lb);
+    const ds = (
+      (
+        await lb.handle('POST', '/api/datasets/synthetic', {
+          seed: 11,
+          startDate: '2026-01-05',
+          days: 1,
+        })
+      ).body as { dataset: { id: number; firstTime: number } }
+    ).dataset;
+    const created = (
+      await lb.handle('POST', '/api/sessions', {
+        datasetId: ds.id,
+        name: 'existing',
+        startTime: ds.firstTime + 600,
+        settings: SETTINGS,
+      })
+    ).body as { session: { id: number } };
+    profiles = { [String(created.session.id)]: { name: 'keep-me' } };
+    const goodBackup = JSON.parse(
+      (await lb.handle('GET', '/api/backup', undefined)).download!.text,
+    );
+
+    // 1. Malformed dataset entry (datasets: [null]) returns 400 without wiping.
+    const badDataset = await lb.handle(
+      'POST',
+      '/api/restore',
+      JSON.stringify({ ...goodBackup, datasets: [null] }),
+    );
+    expect(badDataset.status).toBe(400);
+
+    // 2. Dangling session datasetId returns 400 without wiping.
+    const dangling = JSON.parse(JSON.stringify(goodBackup));
+    dangling.sessions[0].datasetId = 999_999;
+    const badSession = await lb.handle('POST', '/api/restore', JSON.stringify(dangling));
+    expect(badSession.status).toBe(400);
+
+    // Existing datasets, sessions, and profiles remain untouched.
+    const datasetsAfter = (await lb.handle('GET', '/api/datasets', undefined)).body as {
+      datasets: { id: number }[];
+    };
+    const sessionsAfter = (await lb.handle('GET', '/api/sessions', undefined)).body as {
+      sessions: { name: string }[];
+    };
+    expect(datasetsAfter.datasets).toHaveLength(1);
+    expect(sessionsAfter.sessions.map((x) => x.name)).toEqual(['existing']);
+    expect(profiles).toEqual({ [String(created.session.id)]: { name: 'keep-me' } });
+  });
+
+  it('rolls back snapshot if a write throws during restore', async () => {
+    let profiles: Record<string, unknown> = {};
+    const lb = new LocalBackend('test', NOW, {
+      read: () => profiles,
+      write: (m) => (profiles = m),
+    });
+    backends.push(lb);
+    const ds = (
+      (
+        await lb.handle('POST', '/api/datasets/synthetic', {
+          seed: 12,
+          startDate: '2026-01-05',
+          days: 1,
+        })
+      ).body as { dataset: { id: number; firstTime: number } }
+    ).dataset;
+    const created = (
+      await lb.handle('POST', '/api/sessions', {
+        datasetId: ds.id,
+        name: 'original',
+        startTime: ds.firstTime + 600,
+        settings: SETTINGS,
+      })
+    ).body as { session: { id: number } };
+    profiles = { [String(created.session.id)]: { name: 'original-profile' } };
+    const goodBackup = (await lb.handle('GET', '/api/backup', undefined)).download!.text;
+
+    const store = (lb as unknown as { store: { put: (...args: unknown[]) => Promise<number> } })
+      .store;
+    vi.spyOn(store, 'put').mockRejectedValueOnce(new Error('disk full'));
+    const res = await lb.handle('POST', '/api/restore', goodBackup);
+    expect(res.status).toBe(500);
+
+    const datasetsAfter = (await lb.handle('GET', '/api/datasets', undefined)).body as {
+      datasets: { id: number }[];
+    };
+    const sessionsAfter = (await lb.handle('GET', '/api/sessions', undefined)).body as {
+      sessions: { id: number; name: string }[];
+    };
+    expect(datasetsAfter.datasets.map((d) => d.id)).toEqual([ds.id]);
+    expect(sessionsAfter.sessions.map((s) => s.name)).toEqual(['original']);
+    expect(profiles).toEqual({ [String(created.session.id)]: { name: 'original-profile' } });
   });
 
   it('keeps blind sessions hidden: no dataset bars, no rewind, no session file', async () => {

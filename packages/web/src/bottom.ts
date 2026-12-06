@@ -53,6 +53,7 @@ export interface BottomTab {
     state: SessionStateDto,
     sessionId: number,
     navigation?: TradeNavigation,
+    live?: boolean,
   ): void;
 }
 
@@ -241,10 +242,22 @@ export const exportTab: BottomTab = {
 export const journalTab: BottomTab = {
   key: 'pr.journal',
   id: 'journal',
-  render(panel, s, state, id, navigation) {
+  render(panel, s, state, id, navigation, live = false) {
     const trades = state.trading.trades;
     if (trades.length === 0) {
       panel.replaceChildren(el('p', { class: 'muted' }, t('pr.noTrades')));
+      return;
+    }
+    if (live) {
+      renderJournalPanel(
+        panel,
+        s,
+        trades,
+        id,
+        { journal: {}, excursions: [] },
+        navigation ? (tr) => tradeButton(tr, navigation, 'journal') : undefined,
+        true,
+      );
       return;
     }
     panel.replaceChildren(el('p', { class: 'muted' }, '…'));
@@ -271,7 +284,7 @@ export class BottomPanel {
   private active: string;
   private readonly bar: HTMLElement;
   private panel: HTMLElement;
-  private last: { s: SessionSettings; st: SessionStateDto; id: number } | undefined;
+  private last: { s: SessionSettings; st: SessionStateDto; id: number; live: boolean } | undefined;
   private readonly stable = new Map<string, HTMLElement>();
   private readonly mounted = new Set<string>();
 
@@ -337,8 +350,8 @@ export class BottomPanel {
     this.toggle.setAttribute('aria-expanded', String(on));
   }
 
-  render(s: SessionSettings, st: SessionStateDto, id: number): void {
-    this.last = { s, st, id };
+  render(s: SessionSettings, st: SessionStateDto, id: number, live = false): void {
+    this.last = { s, st, id, live };
     this.refresh();
   }
 
@@ -389,7 +402,14 @@ export class BottomPanel {
     const panel = el('div', { class: 'tabpanel', role: 'tabpanel' });
     this.panel.replaceWith(panel);
     this.panel = panel;
-    tab.render(this.panel, this.last.s, this.last.st, this.last.id, this.navigation);
+    tab.render(
+      this.panel,
+      this.last.s,
+      this.last.st,
+      this.last.id,
+      this.navigation,
+      this.last.live,
+    );
     this.panel.scrollTop = scrollTop;
     this.onSelect?.(this.active);
   }
@@ -402,7 +422,7 @@ export class BottomPanel {
       this.stable.set(tab.id, stable);
     }
     if (this.last && !this.mounted.has(tab.id)) {
-      tab.render(stable, this.last.s, this.last.st, this.last.id, this.navigation);
+      tab.render(stable, this.last.s, this.last.st, this.last.id, this.navigation, this.last.live);
       this.mounted.add(tab.id);
     }
     if (this.panel !== stable) {

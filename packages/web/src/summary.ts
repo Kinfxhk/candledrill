@@ -74,19 +74,19 @@ export class CompletionSummary {
     this.current = undefined;
   }
 
-  update(settings: SessionSettings, state: SessionStateDto, id: number): void {
+  update(settings: SessionSettings, state: SessionStateDto, id: number, live = false): void {
     this.current = { settings, state, id };
     if (state.status === 'active') {
       this.root.hidden = true;
       return;
     }
-    const key = `${id}:${state.status}:${state.trading.trades.length}`;
+    const key = `${id}:${live ? 'live' : 'replay'}:${state.status}:${state.trading.trades.length}`;
     if (key !== this.key) {
       this.key = key;
       this.expanded = true;
       this.excursions = [];
       this.unavailable = false;
-      this.pending = state.trading.trades.length > 0;
+      this.pending = !live && state.trading.trades.length > 0;
       const version = ++this.requestVersion;
       if (this.pending) {
         void sessionsApi

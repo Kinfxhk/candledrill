@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createSession, type Bar, type Order } from '@candledrill/core';
-import { sessionsApi, type SessionViewDto } from '../src/api.js';
+import {
+  BarAggregator,
+  createSession,
+  type Bar,
+  type OpenTrade,
+  type Order,
+  type OrderChange,
+} from '@candledrill/core';
+import { api, sessionsApi, type SessionViewDto } from '../src/api.js';
 import { PracticeView } from '../src/practice.js';
 import type { Drawing } from '../src/chart.js';
+import { toast } from '../src/format.js';
 import type * as Format from '../src/format.js';
+import { getSettings, saveSettings, type DrawingFlags } from '../src/settings.js';
+import type { LiveSim } from '../src/live-sim.js';
+import { SidePanel } from '../src/side.js';
 
 vi.mock('../src/format.js', async (original) => ({
   ...(await original<typeof Format>()),
@@ -69,19 +80,55 @@ type ViewInternals = {
   build(): void;
   resetCharts(): void;
   state: SessionViewDto['state'] | undefined;
+  meta: SessionViewDto['session'] | undefined;
   bars: Bar[];
   cursorTime: number;
   drawings: Drawing[];
+  flags: DrawingFlags;
   playing: boolean;
+  speed: number;
+  inFlight: boolean;
+  presentTimer: ReturnType<typeof setTimeout> | undefined;
+  undo: SessionViewDto['state'][];
+  liveSim: boolean;
+  sim: LiveSim | null;
+  priorLive: Map<string, Bar | null>;
   panes: {
-    chart: { updateBar(bar: Bar): void; destroy(): void };
+    tf?: number;
+    muteUntil?: number;
+    chart: {
+      updateBar(bar: Bar): void;
+      destroy(): void;
+      setBarSeconds?(tf: number): void;
+      setIndicators?(...args: unknown[]): void;
+      setBars?(bars: Bar[]): void;
+      setDrawingFlags?(hidden: ReadonlySet<string>, locked: ReadonlySet<string>): void;
+      setDrawings?(drawings: readonly Drawing[], snap: (t: number) => number): void;
+      showRecent?(n: number): void;
+      setMarkers?(...args: unknown[]): void;
+      setPriceLines?(...args: unknown[]): void;
+      refreshLegend?(): void;
+      setBlindAxis?(on: boolean): void;
+    };
     agg: { push(bar: Bar): { bar: Bar } };
   }[];
   els: Record<string, unknown>;
   jump(): Promise<void>;
   reveal(): Promise<void>;
+  applyView(view: SessionViewDto): void;
+  resetPane(p: ViewInternals['panes'][number]): void;
+  renderDrawings(): void;
+  flushPresent(): void;
+  manageStop(recordUndo?: boolean): Promise<void>;
+  setLiveSim(on: boolean): void;
+  exitLiveSim(): void;
+  advanceLive(n: number): Promise<void>;
+  modifyWorking(orderId: number, change: OrderChange): Promise<void>;
   modifyOrderPrice(orderId: number, price: number): Promise<void>;
-  mutate(fn: () => Promise<SessionViewDto>): Promise<void>;
+  mutate(
+    fn: () => Promise<SessionViewDto>,
+    opts?: { rethrow?: boolean; undo?: boolean },
+  ): Promise<void>;
   saveDrawings(drawings: Drawing[]): Promise<void>;
 };
 function internals(view: PracticeView): ViewInternals {
@@ -358,6 +405,404 @@ describe('forming paint does not overwrite newer session state', () => {
     await edit;
     expect(internals(view).state?.trading.realizedPnl).toBe(3);
     expect(internals(view).cursorTime).toBe(stepped.cursorTime);
+    view.close();
+  });
+});
+
+describe('drawing persistence, race ordering, and resetPane styles (P0-1)', () => {
+  it('strips non-schema style properties, snaps back on failure, and ignores stale overlapping saves', async () => {
+    const first = deferred<{ drawings: unknown[] }>();
+    const second = deferred<{ drawings: unknown[] }>();
+    const failSave = deferred<{ drawings: unknown[] }>();
+    const save = vi
+      .spyOn(sessionsApi, 'saveDrawings')
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockReturnValueOnce(failSave.promise);
+    const view = new PracticeView();
+    await view.open(1);
+    const renderDrawings = vi.spyOn(internals(view), 'renderDrawings').mockImplementation(() => {});
+
+    // 1. Overlapping saves: send #1 then #2; #2 resolves with ray, stale #1 resolves later and is ignored.
+    const p1 = internals(view).saveDrawings([
+      { kind: 'hline', id: 'h1', price: 100, color: '#ff0000', width: 3, dashed: true },
+    ]);
+    const p2 = internals(view).saveDrawings([
+      {
+        kind: 'ray',
+        id: 'r1',
+        t1: 1000,
+        p1: 100,
+        t2: 1060,
+        p2: 102,
+        color: '#2962ff',
+        width: 2,
+        dashed: true,
+      },
+    ]);
+    expect(save).toHaveBeenNthCalledWith(1, 1, [{ kind: 'hline', id: 'h1', price: 100 }]);
+    expect(save).toHaveBeenNthCalledWith(2, 1, [
+      { kind: 'ray', id: 'r1', t1: 1000, p1: 100, t2: 1060, p2: 102, color: '#2962ff' },
+    ]);
+
+    second.resolve({
+      drawings: [{ kind: 'ray', id: 'r1', t1: 1000, p1: 100, t2: 1060, p2: 102, color: '#2962ff' }],
+    });
+    await p2;
+    first.resolve({ drawings: [{ kind: 'hline', id: 'h1', price: 100 }] });
+    await p1;
+    expect(internals(view).drawings.map((d) => d.id)).toEqual(['r1']);
+
+    // 2. Latest save failure toasts and calls renderDrawings() so panes snap back.
+    renderDrawings.mockClear();
+    const p3 = internals(view).saveDrawings([{ kind: 'hline', id: 'h2', price: 99 }]);
+    failSave.reject(new Error('save failed'));
+    await p3;
+    expect(toast).toHaveBeenCalledWith('save failed', 'error');
+    expect(renderDrawings).toHaveBeenCalledTimes(1);
+    expect(internals(view).drawings.map((d) => d.id)).toEqual(['r1']);
+    view.close();
+  });
+
+  it('resetPane preserves drawing styles and flags via styledDrawings()', async () => {
+    vi.stubGlobal('requestAnimationFrame', () => 0);
+    vi.stubGlobal('getComputedStyle', () => ({ getPropertyValue: () => '' }));
+    const view = new PracticeView();
+    await view.open(1);
+    const base: Drawing = { kind: 'hline', id: 'h1', price: 100 };
+    internals(view).drawings = [base];
+    internals(view).flags = {
+      hidden: ['h2'],
+      locked: ['h1'],
+      style: { h1: { color: '#ff9800', width: 3, dashed: true } },
+    };
+    const setDrawingFlags = vi.fn();
+    const setDrawings = vi.fn();
+    const pane = {
+      tf: 60,
+      muteUntil: 0,
+      chart: {
+        updateBar: vi.fn(),
+        destroy: vi.fn(),
+        setBarSeconds: vi.fn(),
+        setIndicators: vi.fn(),
+        setBars: vi.fn(),
+        setDrawingFlags,
+        setDrawings,
+        showRecent: vi.fn(),
+        setMarkers: vi.fn(),
+        setPriceLines: vi.fn(),
+        setCountdown: vi.fn(),
+      },
+      agg: new BarAggregator(60),
+    };
+    internals(view).resetPane(pane);
+    expect(setDrawingFlags).toHaveBeenCalledWith(new Set(['h2']), new Set(['h1']));
+    expect(setDrawings).toHaveBeenCalledWith(
+      [{ kind: 'hline', id: 'h1', price: 100, color: '#ff9800', width: 3, dashed: true }],
+      expect.any(Function),
+    );
+    view.close();
+  });
+});
+
+const openTradeFixture = (openTime: number): OpenTrade => ({
+  side: 'long',
+  openTime,
+  entryQty: 1,
+  entryValue: 100,
+  exitQty: 0,
+  exitValue: 0,
+  maxQty: 1,
+  commission: 0,
+  grossPnl: 0,
+  initialRisk: 10,
+  firstEntryRisk: 10,
+  plannedRisk: 10,
+  unprotectedQty: 0,
+});
+
+describe('live sim volume, auto-stop, and resetPane (P1-4)', () => {
+  it('does not double-count volume on a 24-tick bar and manageStop sees sim bar closes', async () => {
+    vi.stubGlobal('requestAnimationFrame', () => 0);
+    vi.stubGlobal('getComputedStyle', () => ({ getPropertyValue: () => '' }));
+    saveSettings({
+      ...getSettings(),
+      breakEvenTicks: 4,
+      breakEvenOffset: 0,
+      trailTicks: null,
+    });
+    const view = new PracticeView();
+    await view.open(1);
+    const openState = internals(view).state!;
+    // Open long @ 100 with protective stop @ 90 during replay.
+    internals(view).state = {
+      ...openState,
+      trading: {
+        ...openState.trading,
+        position: { qty: 1, avgPrice: 100 },
+        openTrade: openTradeFixture(a.cursorTime),
+        orders: [{ ...stopOrder(a.cursorTime), price: 90 }],
+      },
+    };
+    const painted: Bar[] = [];
+    const pane = {
+      tf: 60,
+      muteUntil: 0,
+      chart: {
+        updateBar: (b: Bar) => painted.push(b),
+        destroy: vi.fn(),
+        setBarSeconds: vi.fn(),
+        setIndicators: vi.fn(),
+        setBars: vi.fn(),
+        setDrawingFlags: vi.fn(),
+        setDrawings: vi.fn(),
+        showRecent: vi.fn(),
+        setMarkers: vi.fn(),
+        setPriceLines: vi.fn(),
+        setCountdown: vi.fn(),
+      },
+      agg: new BarAggregator(60),
+    };
+    internals(view).panes.push(pane);
+
+    const simBar: Bar = { time: 1_060, open: 100, high: 105, low: 99, close: 103, volume: 100 };
+    vi.spyOn(api, 'barsFrom').mockResolvedValue({
+      bars: [simBar],
+    });
+
+    internals(view).setLiveSim(true);
+    // 1. Mid-bar resetPane replays priorLive and paints forming bar.
+    await internals(view).advanceLive(12);
+    expect(painted.at(-1)!.volume).toBeCloseTo(50, 5);
+    const setBars = pane.chart.setBars;
+    painted.length = 0;
+    internals(view).resetPane(pane);
+    expect(setBars).toHaveBeenCalledTimes(1);
+    expect(painted.at(-1)!.volume).toBeCloseTo(50, 5);
+
+    // 2. Completing tick: final committed volume is 100 (not 200), this.bars untouched, manageStop moved SL to BE (100).
+    await internals(view).advanceLive(12);
+    expect(painted.at(-1)!.volume).toBe(100);
+    expect(internals(view).bars).toHaveLength(1);
+    expect(internals(view).sim?.bars).toHaveLength(1);
+    const stopAfter = internals(view).state?.trading.orders.find((o) => o.id === 7);
+    expect(stopAfter?.price).toBe(100);
+
+    // 3. exitLiveSim clears sim bars and restores replay state.
+    const simRef = internals(view).sim!;
+    internals(view).exitLiveSim();
+    expect(internals(view).sim).toBeNull();
+    expect(simRef.bars).toHaveLength(0);
+    view.close();
+  });
+});
+
+describe('blind end-of-data chrome (P1-5)', () => {
+  it('updates meta, revealBanner, clock, and jump visibility on finished view without replacing drawings', async () => {
+    vi.stubGlobal('getComputedStyle', () => ({ getPropertyValue: () => '' }));
+    const view = new PracticeView();
+    await view.open(1);
+    vi.mocked(PracticeView.prototype.render).mockRestore();
+    const clock = { textContent: '' };
+    const revealBanner = { hidden: true, textContent: '' };
+    const reveal = { hidden: false };
+    const jumpLabel = { hidden: true };
+    const jumpBtn = { hidden: true };
+    const jumpInput = { value: '' };
+    const banner = { className: '', textContent: '' };
+    const step = { disabled: false };
+    const step10 = { disabled: false };
+    const play = { disabled: false, dataset: {}, textContent: '', setAttribute: vi.fn() };
+    internals(view).els = {
+      clock,
+      revealBanner,
+      reveal,
+      jumpLabel,
+      jumpBtn,
+      jumpInput,
+      banner,
+      step,
+      step10,
+      play,
+    };
+    const keepDrawing: Drawing = { kind: 'hline', id: 'keep', price: 100 };
+    internals(view).drawings = [keepDrawing];
+
+    const timeShift = 1_000_000;
+    const realStart = Math.floor(Date.UTC(2026, 0, 5, 9, 30) / 1000);
+    const realNow = realStart + 60;
+    const finishedView: SessionViewDto = {
+      session: {
+        ...a.session,
+        startTime: realStart + timeShift,
+        settings: {
+          ...settings,
+          symbol: 'BLIND',
+          blind: { revealed: true, symbol: 'ES', timeShift, priceOffset: 25 },
+        },
+      },
+      state: { ...a.state, status: 'finished', statusReason: 'end-of-data' },
+      cursorTime: realNow + timeShift,
+    };
+    internals(view).applyView(finishedView);
+    expect(revealBanner.hidden).toBe(false);
+    expect(revealBanner.textContent).toContain('ES');
+    expect(clock.textContent).not.toMatch(/Day \d+/);
+    expect(clock.textContent).toContain('2026-01-05');
+    expect(jumpLabel.hidden).toBe(false);
+    expect(jumpBtn.hidden).toBe(false);
+    expect(internals(view).drawings).toEqual([keepDrawing]);
+    view.close();
+  });
+});
+
+describe('modify dialog error handling and order-drag safety (P1-6)', () => {
+  it('keeps SidePanel modify dialog open on rejected modify and toasts once', async () => {
+    vi.spyOn(sessionsApi, 'modifyOrder').mockRejectedValueOnce(new Error('invalid stop price'));
+    const view = new PracticeView();
+    await view.open(1);
+    await expect(internals(view).modifyWorking(7, { price: 95 })).rejects.toThrow(
+      'invalid stop price',
+    );
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenCalledWith('invalid stop price', 'error');
+
+    // Verify SidePanel keeps dialog open when actions.modify rejects.
+    const makeEl = () => {
+      const listeners = new Map<string, (() => void)[]>();
+      const node = {
+        attrs: {} as Record<string, string>,
+        children: [] as unknown[],
+        className: '',
+        hidden: false,
+        disabled: false,
+        value: '',
+        step: '',
+        textContent: '',
+        style: {},
+        showModal: vi.fn(),
+        close: vi.fn(),
+        setAttribute(k: string, v: string) {
+          this.attrs[k] = v;
+        },
+        getAttribute(k: string) {
+          return this.attrs[k] ?? null;
+        },
+        addEventListener(type: string, fn: () => void) {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        append(...items: unknown[]) {
+          this.children.push(...items);
+        },
+        replaceChildren(...items: unknown[]) {
+          this.children = items;
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        click() {
+          for (const fn of listeners.get('click') ?? []) fn();
+        },
+        listeners,
+      };
+      return node;
+    };
+    const root = makeEl();
+    vi.stubGlobal('document', {
+      body: makeEl(),
+      activeElement: null,
+      createElement: () => makeEl(),
+      getElementById: () => makeEl(),
+      addEventListener: vi.fn(),
+    });
+    const side = new SidePanel(root as unknown as HTMLElement, {
+      place: async () => {},
+      cancel: async () => {},
+      modify: (oid, ch) => internals(view).modifyWorking(oid, ch),
+      flatten: async () => {},
+      ticketChanged: () => {},
+    });
+    side.render(settings, {
+      ...a.state,
+      trading: { ...a.state.trading, orders: [stopOrder(a.cursorTime)] },
+    });
+    vi.spyOn(sessionsApi, 'modifyOrder').mockRejectedValueOnce(new Error('bad price'));
+    side.openModify(7);
+    const dialog = (side as unknown as { dialog: { close: ReturnType<typeof vi.fn> } }).dialog;
+    await (side as unknown as { submitModify(): Promise<void> }).submitModify();
+    expect(dialog.close).not.toHaveBeenCalled();
+    view.close();
+  });
+
+  it('modifyOrderPrice flushes present timer, pushes undo once, and respects inFlight', async () => {
+    const view = new PracticeView();
+    await view.open(1);
+    internals(view).state = {
+      ...internals(view).state!,
+      trading: { ...internals(view).state!.trading, orders: [stopOrder(a.cursorTime)] },
+    };
+
+    // Guarded by inFlight: rejects without calling API.
+    const modifySpy = vi.spyOn(sessionsApi, 'modifyOrder').mockResolvedValue(withPnl(a, 11));
+    internals(view).inFlight = true;
+    await expect(internals(view).modifyOrderPrice(7, 95)).rejects.toThrow();
+    expect(modifySpy).not.toHaveBeenCalled();
+    internals(view).inFlight = false;
+
+    // Calls flushPresent() and pushes 1 undo snapshot.
+    const flushSpy = vi.spyOn(internals(view), 'flushPresent');
+    await internals(view).modifyOrderPrice(7, 95);
+    expect(flushSpy).toHaveBeenCalledTimes(1);
+    expect(internals(view).undo).toHaveLength(1);
+    view.close();
+  });
+});
+
+describe('undo single-push and step during forming animation (P1-7)', () => {
+  it('step + manageStop pushes 1 undo snapshot and step(1) flushes presentTimer while play waits', async () => {
+    vi.useFakeTimers();
+    saveSettings({
+      ...getSettings(),
+      breakEvenTicks: 2,
+      breakEvenOffset: 0,
+      trailTicks: null,
+    });
+    const step1View = formingStep(0);
+    // Position open at 98, bar closes at 100 (+2 points = +8 ticks >= breakEvenTicks=2), stop at 90.
+    step1View.state.trading.position = { qty: 1, avgPrice: 98 };
+    step1View.state.trading.openTrade = openTradeFixture(a.cursorTime);
+    step1View.state.trading.lastClose = 100;
+    const stepSpy = vi
+      .spyOn(sessionsApi, 'step')
+      .mockResolvedValueOnce(structuredClone(step1View))
+      .mockResolvedValueOnce({ ...formingStep(1), revealed: [bar(a.cursorTime + 60 * 7)] });
+    const modifySpy = vi.spyOn(sessionsApi, 'modifyOrder').mockResolvedValue(withPnl(step1View, 1));
+
+    const view = new PracticeView();
+    await view.open(1);
+    const flushSpy = vi.spyOn(internals(view), 'flushPresent');
+    await view.step(1);
+
+    // Step + manageStop pushed only 1 undo snapshot.
+    expect(modifySpy).toHaveBeenCalledTimes(1);
+    expect(internals(view).undo).toHaveLength(1);
+    expect(internals(view).presentTimer).toBeDefined();
+
+    // Play loop waits while presentTimer is active (at 10x speed, carry hits 1 every 100ms, while presentTimer lasts 420ms).
+    internals(view).speed = 10;
+    view.play();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(stepSpy).toHaveBeenCalledTimes(1);
+    expect(internals(view).presentTimer).toBeDefined();
+    view.pause();
+
+    // step(1) while presentTimer is active calls flushPresent and steps immediately.
+    flushSpy.mockClear();
+    await view.step(1);
+    expect(flushSpy).toHaveBeenCalledTimes(1);
+    expect(stepSpy).toHaveBeenCalledTimes(2);
     view.close();
   });
 });
