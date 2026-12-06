@@ -398,6 +398,43 @@ describe('backup and restore', () => {
     expect(next.json().dataset.id).toBe(ds.id + 1);
   });
 
+  it('restores a dataset with constant non-zero phase alignment (e.g. 09:30 hourly)', async () => {
+    const dir = tmp();
+    const { a } = await setup(join(dir, 'candledrill.db'));
+    const csv = [
+      'time,open,high,low,close,volume',
+      '2026-01-05T09:30:00Z,100,101,99,100.5,10',
+      '2026-01-05T10:30:00Z,100.5,102,100,101,12',
+      '2026-01-05T11:30:00Z,101,103,100.5,102,15',
+    ].join('\n');
+    const imp = await a.inject({
+      method: 'POST',
+      url: '/api/datasets/import',
+      payload: {
+        name: 'Hourly 0930',
+        symbol: 'ES',
+        tickSize: 0.25,
+        csv,
+        options: {
+          hasHeader: true,
+          mapping: { time: 0, open: 1, high: 2, low: 3, close: 4, volume: 5 },
+          timeframeSeconds: 3600,
+        },
+      },
+    });
+    expect(imp.statusCode).toBe(201);
+    const impId = imp.json().dataset.id as number;
+    const backup = await a.inject({ method: 'GET', url: '/api/backup' });
+    expect(backup.statusCode).toBe(200);
+    await a.inject({ method: 'DELETE', url: `/api/datasets/${impId}` });
+    const res = await restore(a, backup.rawPayload);
+    expect(res.statusCode).toBe(200);
+    const list = (await a.inject({ method: 'GET', url: '/api/datasets' })).json().datasets as {
+      name: string;
+    }[];
+    expect(list.some((d) => d.name === 'Hourly 0930')).toBe(true);
+  });
+
   it('rejects unusable runtime data before replacing the library or writing a previous copy', async () => {
     const dir = tmp();
     const { a, ds } = await setup(join(dir, 'candledrill.db'));

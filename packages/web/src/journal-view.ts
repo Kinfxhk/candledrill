@@ -175,6 +175,7 @@ export function renderJournalPanel(
   sessionId: number,
   payload: { journal: Journal; excursions: readonly Excursion[] },
   viewButton?: (trade: Trade) => HTMLElement,
+  liveMode = false,
 ): void {
   const live: Record<string, JournalEntry> = { ...payload.journal };
   const ex = new Map(payload.excursions.map((e) => [e.tradeId, e]));
@@ -446,8 +447,10 @@ export function renderJournalPanel(
             })
             .catch((err: Error) => toast(err.message, 'error'));
         };
-        for (const input of [tags, note, setupInput, market, emotion, plan, planNote])
-          input.addEventListener('change', save);
+        for (const input of [tags, note, setupInput, market, emotion, plan, planNote]) {
+          if (liveMode) input.disabled = true;
+          else input.addEventListener('change', save);
+        }
         const exc = (ticks: number | undefined, r: number | null | undefined) =>
           ticks === undefined
             ? '–'

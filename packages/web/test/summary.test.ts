@@ -249,4 +249,13 @@ describe('completion summary lifecycle', () => {
     expect(f.find('summary-journal')).toBeNull();
     expect(read).not.toHaveBeenCalled();
   });
+  it('skips journal fetch in live sim mode and renders sim trades cleanly', () => {
+    const read = vi.spyOn(sessionsApi, 'journal');
+    const f = fixture();
+    f.summary.update(settings, terminal([trade(1, -10)]), 1, true);
+    expect(read).not.toHaveBeenCalled();
+    expect(f.root.hidden).toBe(false);
+    expect(f.find('completion-details')).not.toBeNull();
+    expect(f.find('summary-trade-1')?.children.join('')).toContain('-10.00');
+  });
 });

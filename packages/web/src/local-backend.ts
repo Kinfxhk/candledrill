@@ -43,6 +43,7 @@ import {
   tradesToCsv,
   upgradeState,
   resolvePracticeTimeframe,
+  validateBars,
   validateSettings,
   visibleBars,
   type Bar,
@@ -115,6 +116,8 @@ class HttpError extends Error {
 const fail = (status: number, error: string, extra: Record<string, unknown> = {}): never => {
   throw new HttpError(status, { error, ...extra });
 };
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
 
 // ------------------------------------------------------------------ IndexedDB
 function req<T>(r: IDBRequest<T>): Promise<T> {
@@ -211,6 +214,23 @@ class Store {
     for (const s of ['datasets', 'bars', 'sessions']) tx.objectStore(s).clear();
     await done(tx);
   }
+  async restoreSnapshot(
+    datasets: DatasetRecord[],
+    bars: Map<number, Bar[]>,
+    sessions: SessionRecord[],
+  ): Promise<void> {
+    const db = await this.db();
+    const tx = db.transaction(['datasets', 'bars', 'sessions'], 'readwrite');
+    for (const s of ['datasets', 'bars', 'sessions']) tx.objectStore(s).clear();
+    for (const d of datasets) {
+      tx.objectStore('datasets').put(d);
+      tx.objectStore('bars').put(bars.get(d.id) ?? [], d.id);
+    }
+    for (const s of sessions) {
+      tx.objectStore('sessions').put(s);
+    }
+    await done(tx);
+  }
 }
 
 // ------------------------------------------------------------------ helpers mirrored from the server
@@ -280,6 +300,133 @@ function sessionView(row: SessionRecord, bars: readonly Bar[], state: SessionSta
     session: { ...rest, settings: blind ? { ...base, blind } : base },
     state,
     cursorTime: bars[state.cursor]!.time,
+  };
+}
+
+function badBackup(error: string, extra: Record<string, unknown> = {}): HttpError {
+  return new HttpError(400, { error, ...extra });
+}
+
+function validateBrowserBackup(raw: unknown): {
+  datasets: { record: DatasetRecord; bars: Bar[] }[];
+  sessions: SessionRecord[];
+  sessionProfiles: Record<string, unknown> | undefined;
+} {
+  if (!isPlainObject(raw) || raw.format !== LOCAL_BACKUP_FORMAT || !Array.isArray(raw.datasets))
+    throw badBackup('not a CandleDrill browser backup');
+  if (raw.formatVersion !== undefined && raw.formatVersion !== 1)
+    throw badBackup('unsupported backup version');
+  if (raw.bars !== undefined && !isPlainObject(raw.bars)) throw badBackup('invalid bars in backup');
+  if (raw.sessions !== undefined && !Array.isArray(raw.sessions))
+    throw badBackup('invalid sessions in backup');
+  if (raw.sessionProfiles !== undefined && !isPlainObject(raw.sessionProfiles))
+    throw badBackup('invalid sessionProfiles in backup');
+
+  const barsMap = (raw.bars ?? {}) as Record<string, unknown>;
+  const datasetsById = new Map<number, { record: DatasetRecord; bars: Bar[] }>();
+  const datasets: { record: DatasetRecord; bars: Bar[] }[] = [];
+  for (const item of raw.datasets) {
+    if (!isPlainObject(item)) throw badBackup('a dataset in the backup is invalid');
+    const id = item.id;
+    if (typeof id !== 'number' || !Number.isInteger(id) || id < 1)
+      throw badBackup('a dataset in the backup has an invalid id');
+    if (datasetsById.has(id)) throw badBackup('backup contains duplicate dataset ids');
+    if (
+      typeof item.name !== 'string' ||
+      item.name.length === 0 ||
+      typeof item.symbol !== 'string' ||
+      item.symbol.length === 0 ||
+      (item.source !== 'synthetic' && item.source !== 'user-import') ||
+      typeof item.synthetic !== 'boolean' ||
+      typeof item.timeframeSeconds !== 'number' ||
+      !Number.isFinite(item.timeframeSeconds) ||
+      item.timeframeSeconds <= 0 ||
+      typeof item.tickSize !== 'number' ||
+      !Number.isFinite(item.tickSize) ||
+      item.tickSize <= 0 ||
+      typeof item.utcOffsetMinutes !== 'number' ||
+      !Number.isFinite(item.utcOffsetMinutes) ||
+      typeof item.barCount !== 'number' ||
+      !Number.isInteger(item.barCount) ||
+      item.barCount < 0 ||
+      (item.firstTime !== null &&
+        (typeof item.firstTime !== 'number' || !Number.isFinite(item.firstTime))) ||
+      (item.lastTime !== null &&
+        (typeof item.lastTime !== 'number' || !Number.isFinite(item.lastTime))) ||
+      typeof item.createdAt !== 'string' ||
+      (item.generator !== null && item.generator !== undefined && !isPlainObject(item.generator))
+    )
+      throw badBackup('a dataset in the backup has invalid metadata');
+    const rawBars = barsMap[String(id)];
+    if (!Array.isArray(rawBars) || !rawBars.every(isPlainObject))
+      throw badBackup('a dataset in the backup is missing valid bars');
+    const dsBars = rawBars as unknown as Bar[];
+    if (dsBars.length !== item.barCount)
+      throw badBackup('a dataset in the backup has a mismatched bar count');
+    if (validateBars(dsBars, { timeframeSeconds: item.timeframeSeconds }).length > 0)
+      throw badBackup('a dataset in the backup has invalid bars');
+    const entry = { record: item as unknown as DatasetRecord, bars: dsBars };
+    datasetsById.set(id, entry);
+    datasets.push(entry);
+  }
+
+  const sessions: SessionRecord[] = [];
+  for (const item of (raw.sessions ?? []) as unknown[]) {
+    if (!isPlainObject(item)) throw badBackup('a practice session in the backup is invalid');
+    if (
+      typeof item.id !== 'number' ||
+      !Number.isInteger(item.id) ||
+      item.id < 1 ||
+      typeof item.datasetId !== 'number' ||
+      !Number.isInteger(item.datasetId) ||
+      typeof item.createdAt !== 'string' ||
+      typeof item.updatedAt !== 'string' ||
+      !isPlainObject(item.settings)
+    )
+      throw badBackup('a practice session in the backup has invalid metadata');
+    const dsEntry = datasetsById.get(item.datasetId);
+    if (!dsEntry) throw badBackup('a practice session in the backup references a missing dataset');
+    const { record: ds, bars: dsBars } = dsEntry;
+    const { blind, ...settings } = item.settings as unknown as StoredSettings;
+    const parsedSession = parseSessionFile(
+      JSON.stringify({
+        format: 'candledrill-session',
+        formatVersion: 2,
+        name: item.name,
+        startTime: item.startTime,
+        settings,
+        blind,
+        state: item.state,
+        drawings: item.drawings,
+        journal: item.journal,
+      }),
+      { source: 'backup' },
+    );
+    if (!parsedSession.file)
+      throw badBackup('a practice session in the backup is invalid', {
+        issues: parsedSession.issues,
+      });
+    const f = parsedSession.file;
+    let sessionBars = dsBars;
+    if (f.blind) {
+      if (f.blind.symbol !== ds.symbol || blindIssues(f.blind, dsBars, f.settings.tickSize).length)
+        throw badBackup('a blind practice session in the backup is invalid');
+      sessionBars = disguiseBars(dsBars, f.blind, f.settings.tickSize);
+    } else if (f.settings.symbol !== ds.symbol) {
+      throw badBackup('a practice session in the backup has the wrong symbol');
+    }
+    if (
+      checkSessionState(sessionBars, f.settings, f.state, { source: 'backup' }).length ||
+      journalIssues(item.journal ?? {}, f.state.trading.trades).length
+    )
+      throw badBackup('a practice session in the backup does not match its dataset');
+    sessions.push(item as unknown as SessionRecord);
+  }
+
+  return {
+    datasets,
+    sessions,
+    sessionProfiles: raw.sessionProfiles as Record<string, unknown> | undefined,
   };
 }
 
@@ -539,13 +686,7 @@ export class LocalBackend {
       };
     }
     if (method === 'POST' && p === '/api/restore') {
-      let parsed: {
-        format?: string;
-        datasets?: DatasetRecord[];
-        bars?: Record<string, Bar[]>;
-        sessions?: SessionRecord[];
-        sessionProfiles?: Record<string, unknown>;
-      };
+      let parsed: unknown;
       try {
         parsed = JSON.parse(
           typeof body === 'string' ? body : new TextDecoder().decode(body as ArrayBuffer),
@@ -553,32 +694,48 @@ export class LocalBackend {
       } catch {
         return fail(400, 'not a CandleDrill browser backup (JSON)');
       }
-      if (parsed.format !== LOCAL_BACKUP_FORMAT || !Array.isArray(parsed.datasets))
-        fail(400, 'not a CandleDrill browser backup');
-      await this.store.clearAll();
-      this.barCache.clear();
-      this.blindCache.clear();
-      this.prints.clear();
-      const idMap = new Map<number, number>();
-      for (const d of parsed.datasets!) {
-        const { id, ...rest } = d;
-        const rec = await this.store.insertDataset(rest, parsed.bars?.[id] ?? []);
-        idMap.set(id, rec.id);
+      const validated = validateBrowserBackup(parsed);
+      const snapshotDatasets = await this.store.all<DatasetRecord>('datasets');
+      const snapshotBars = new Map<number, Bar[]>();
+      for (const d of snapshotDatasets) snapshotBars.set(d.id, await this.store.bars(d.id));
+      const snapshotSessions = await this.store.all<SessionRecord>('sessions');
+      const snapshotProfiles = this.extras.read();
+      try {
+        await this.store.clearAll();
+        this.barCache.clear();
+        this.blindCache.clear();
+        this.prints.clear();
+        const idMap = new Map<number, number>();
+        for (const { record, bars } of validated.datasets) {
+          const { id, ...rest } = record;
+          const rec = await this.store.insertDataset(rest, bars);
+          idMap.set(id, rec.id);
+        }
+        let sessions = 0;
+        const profiles: Record<string, unknown> = {};
+        for (const s of validated.sessions) {
+          const datasetId = idMap.get(s.datasetId)!;
+          const { id: oldId, ...rest } = s;
+          const newId = await this.store.put('sessions', { ...rest, datasetId } as SessionRecord);
+          // Session ids change on restore: carry each session's rule profile to its new id.
+          const prof = validated.sessionProfiles?.[String(oldId)];
+          if (prof) profiles[String(newId)] = prof;
+          sessions++;
+        }
+        this.extras.write(profiles);
+        return ok({ datasets: idMap.size, sessions, previousCopy: null });
+      } catch (err) {
+        try {
+          await this.store.restoreSnapshot(snapshotDatasets, snapshotBars, snapshotSessions);
+          this.barCache.clear();
+          this.blindCache.clear();
+          this.prints.clear();
+          this.extras.write(snapshotProfiles);
+        } catch {
+          /* best-effort rollback */
+        }
+        throw err;
       }
-      let sessions = 0;
-      const profiles: Record<string, unknown> = {};
-      for (const s of parsed.sessions ?? []) {
-        const datasetId = idMap.get(s.datasetId);
-        if (datasetId === undefined) continue;
-        const { id: oldId, ...rest } = s;
-        const newId = await this.store.put('sessions', { ...rest, datasetId } as SessionRecord);
-        // Session ids change on restore: carry each session's rule profile to its new id.
-        const prof = parsed.sessionProfiles?.[String(oldId)];
-        if (prof) profiles[String(newId)] = prof;
-        sessions++;
-      }
-      this.extras.write(profiles);
-      return ok({ datasets: idMap.size, sessions, previousCopy: null });
     }
 
     // ---------------------------------------------------------------- sessions
