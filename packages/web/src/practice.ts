@@ -18,7 +18,10 @@ import {
   tapeAtOrBefore,
   practiceChartTimeframes,
   roundToTick,
+  sessionEquity,
   tickDecimals,
+  trailingFloor,
+  unrealizedPnl,
   workingOrders,
   type Bar,
   type OrderChange,
@@ -57,6 +60,7 @@ import {
   exportTab,
   fillsTab,
   journalTab,
+  positionsTab,
   statsTab,
   tradesTab,
   type BottomTab,
@@ -219,6 +223,9 @@ export class PracticeView {
   private barMenu: HTMLElement | undefined;
   private barMenuCloser: ((ev: Event) => void) | undefined;
   private quickTrade: HTMLElement | undefined;
+  private leftRail: HTMLElement | undefined;
+  private kpiStrip: HTMLElement | undefined;
+  private tfSwitcher: HTMLElement | undefined;
   private concealDrawings = false;
   private checkpoints: Checkpoint[] = [];
   private rulesView: RulesView | undefined;
@@ -330,6 +337,9 @@ export class PracticeView {
     this.speedSelects = [];
     this.side = undefined;
     this.bottom = undefined;
+    this.leftRail = undefined;
+    this.kpiStrip = undefined;
+    this.tfSwitcher = undefined;
     this.reviewingTradeId = undefined;
     this.undo = [];
     this.tape.clear();
@@ -441,6 +451,36 @@ export class PracticeView {
       el('span', { 'data-i18n': 'pr.jump' }, t('pr.jump')),
       jumpInput,
     );
+    this.kpiStrip = el('div', { class: 'kpi-strip num', 'data-testid': 'kpi-strip' });
+    this.tfSwitcher = el('div', {
+      class: 'tf-switcher',
+      role: 'group',
+      'aria-label': t('pr.tf'),
+      'data-testid': 'tf-switcher',
+    });
+    const tfs = this.chartTimeframes();
+    const initialTf = tfs[0] ?? 60;
+    for (const tfVal of tfs.slice(0, 5)) {
+      const tfBtn = el(
+        'button',
+        {
+          type: 'button',
+          class: 'small ghost',
+          'data-tf': String(tfVal),
+          'aria-pressed': String(tfVal === initialTf),
+        },
+        tfLabel(tfVal),
+      );
+      tfBtn.addEventListener('click', () => {
+        const p = this.panes[0];
+        if (!p) return;
+        p.tf = tfVal;
+        p.select.value = String(tfVal);
+        this.resetPane(p);
+        this.syncTfSwitcher(tfVal);
+      });
+      this.tfSwitcher.append(tfBtn);
+    }
     const toolbar = el(
       'div',
       { class: 'toolbar' },
@@ -456,6 +496,7 @@ export class PracticeView {
             t('pr.blindBadge'),
           )
         : el('span', { class: 'muted' }, m.settings.symbol),
+      this.tfSwitcher,
       reveal,
       el(
         'div',
@@ -483,6 +524,7 @@ export class PracticeView {
       el('span', { class: 'tb-wide row' }, link),
       el('span', { class: 'spacer' }),
       replayState,
+      this.kpiStrip,
       clock,
       this.pnlChip!,
       sheetBtn,
@@ -492,7 +534,11 @@ export class PracticeView {
     this.rulesStrip = new RulesStrip(chartCol);
     chartCol.append(charts);
     this.quickTrade = this.buildQuickTrade();
-    charts.append(this.quickTrade);
+    this.leftRail = el('aside', {
+      class: 'left-rail',
+      'data-testid': 'left-rail',
+      'aria-label': t('pr.drawTools'),
+    });
     const sideToggle = el(
       'button',
       {
@@ -515,7 +561,7 @@ export class PracticeView {
       sideToggle.title = t(key);
       sideToggle.setAttribute('aria-label', t(key));
     });
-    const workspace = el('div', { class: 'workspace' }, chartCol, sideToggle, side);
+    const workspace = el('div', { class: 'workspace' }, this.leftRail!, chartCol, sideToggle, side);
     const bottom = el('div', { class: 'bottom', 'data-testid': 'bottom' });
     const summary = el('section', {
       class: 'completion-summary',
@@ -568,6 +614,7 @@ export class PracticeView {
       cancel: (oid) => this.cancelWorking(oid),
       modify: (oid, change) => this.modifyWorking(oid, change),
       flatten: () => this.flattenAll(),
+      reverse: () => this.reversePosition(),
       ticketChanged: () => this.decorate(),
       closeSheet: () => this.setSheet(false),
     });
@@ -609,6 +656,7 @@ export class PracticeView {
       bottom,
       [
         tradesTab,
+        positionsTab,
         ordersTab,
         rulesTab,
         journalTab,
@@ -627,9 +675,20 @@ export class PracticeView {
     );
     // Only an actually open panel is an overlay (onSelect also runs on every render).
     this.bottom.onExpandedChange = (on) => {
+      try {
+        localStorage.setItem('candledrill.bottomExpanded', on ? '1' : '0');
+      } catch {
+        /* private mode */
+      }
       if (on) this.bottomOpened();
       else overlays.closed('bottom');
     };
+    const desktopDock =
+      typeof window !== 'undefined' &&
+      window.innerWidth >= 1366 &&
+      window.innerHeight >= 800 &&
+      localStorage.getItem('candledrill.bottomExpanded') !== '0';
+    if (desktopDock) this.bottom.setExpanded(true);
     returnLive.addEventListener('click', () => this.returnToCurrent());
 
     this.summary = new CompletionSummary(summary, () => {
@@ -884,10 +943,12 @@ export class PracticeView {
       { type: 'button', class: 'small ghost', 'data-i18n': 'pr.indicators' },
       t('pr.indicators'),
     );
+    const isPrimary = this.panes.length === 0;
     const head = el(
       'div',
       { class: 'chart-head' },
       select,
+      ...(isPrimary && this.quickTrade ? [this.quickTrade] : []),
       el('span', { class: 'spacer' }),
       indBtn,
     );
@@ -899,7 +960,8 @@ export class PracticeView {
     chart.setBarSeconds(tf);
     chart.setBlindAxis(this.blindHidden);
     chart.setIndicators(this.indicatorConfig, this.aggOpts());
-    const palette = new DrawingPalette(body, {
+    const paletteHost = isPrimary && this.leftRail ? this.leftRail : body;
+    const palette = new DrawingPalette(paletteHost, {
       select: (tool) => this.setDrawMode(tool),
       clear: () => void this.saveDrawings([]),
     });
@@ -949,8 +1011,16 @@ export class PracticeView {
     select.addEventListener('change', () => {
       pane.tf = Number(select.value);
       this.resetPane(pane);
+      if (pane === this.panes[0]) this.syncTfSwitcher(pane.tf);
     });
     this.panes.push(pane);
+  }
+
+  private syncTfSwitcher(tf: number): void {
+    if (!this.tfSwitcher) return;
+    for (const b of this.tfSwitcher.querySelectorAll('button')) {
+      b.setAttribute('aria-pressed', String(Number(b.getAttribute('data-tf')) === tf));
+    }
   }
 
   private resetPane(p: ChartPane): void {
@@ -2036,13 +2106,36 @@ export class PracticeView {
     if (!this.state || !this.meta || !this.pnlChip) return;
     const tr = this.state.trading;
     const s = this.meta.settings;
-    const open = tr.position
-      ? (tr.lastClose - tr.position.avgPrice) * tr.position.qty * s.pointValue
-      : 0;
+    const open = unrealizedPnl(tr, s.pointValue);
+    const equity = sessionEquity(s, this.state);
     const total = tr.realizedPnl + open;
     const pos = tr.position ? `${tr.position.qty > 0 ? '+' : ''}${tr.position.qty}` : t('v1.flat');
     this.pnlChip.textContent = `${pos} · ${t('v1.pnl')} ${fmtMoney(total)}`;
     this.pnlChip.className = `pnl-chip num ${total > 0 ? 'up' : total < 0 ? 'down' : ''}`;
+    if (this.kpiStrip) {
+      const item = (label: string, val: string, cls = '', testid = '') =>
+        el(
+          'div',
+          { class: 'kpi-item', ...(testid ? { 'data-testid': testid } : {}) },
+          el('span', { class: 'kpi-k' }, label),
+          el('span', { class: `kpi-v ${cls}` }, val),
+        );
+      const dd = trailingFloor(s, this.state);
+      const mllRoom = dd !== null ? equity - dd : null;
+      this.kpiStrip.replaceChildren(
+        item(t('pr.equity'), fmtMoney(equity), '', 'kpi-equity'),
+        item('uPnL', fmtMoney(open), open > 0 ? 'up' : open < 0 ? 'down' : '', 'kpi-upnl'),
+        item(
+          'rPnL',
+          fmtMoney(tr.realizedPnl),
+          tr.realizedPnl > 0 ? 'up' : tr.realizedPnl < 0 ? 'down' : '',
+          'kpi-rpnl',
+        ),
+        ...(mllRoom !== null
+          ? [item('MLL', fmtMoney(mllRoom), mllRoom <= 0 ? 'down' : '', 'kpi-dd')]
+          : []),
+      );
+    }
   }
 
   // ---------------------------------------------------------------- state

@@ -1,0 +1,571 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/*
+ * Pro-grade trading terminal layout & aesthetic layer.
+ * Hairline 1px panes, dark-first fintech palette, 4-zone workstation geometry,
+ * tabular-nums density, zero card soup, zero neon glow.
+ */
+
+:root {
+  --bg: #0b0e14;
+  --chart-bg: #0b0e14;
+  --panel: #10141c;
+  --panel-2: #161b26;
+  --panel-3: #1c2230;
+  --border: #1e2533;
+  --grid: #151a24;
+  --text: #e2e8f0;
+  --muted: #7c879b;
+  --accent: #3b82f6;
+  --accent-ink: #ffffff;
+  --up: #10b981;
+  --down: #ef4444;
+  --warn: #f59e0b;
+  --focus: #3b82f6;
+  --radius: 4px;
+  --r: 4px;
+  --r-sm: 3px;
+  color-scheme: dark;
+}
+
+:root[data-theme='light'] {
+  --bg: #f4f6f9;
+  --chart-bg: #ffffff;
+  --panel: #ffffff;
+  --panel-2: #f1f4f9;
+  --panel-3: #e5eaf2;
+  --border: #dde2ec;
+  --grid: #eef2f7;
+  --text: #0f172a;
+  --muted: #475569;
+  --accent: #2563eb;
+  --accent-ink: #ffffff;
+  --up: #059669;
+  --down: #dc2626;
+  --warn: #d97706;
+  --focus: #2563eb;
+  color-scheme: light;
+}
+
+/* Remove decorative neon box-shadow glow on hover */
+button.buy:hover:not(:disabled) {
+  box-shadow: none;
+  background: color-mix(in srgb, var(--up) 88%, #ffffff);
+  border-color: var(--up);
+}
+button.sell:hover:not(:disabled) {
+  box-shadow: none;
+  background: color-mix(in srgb, var(--down) 88%, #ffffff);
+  border-color: var(--down);
+}
+button.primary:hover:not(:disabled) {
+  box-shadow: none;
+  background: color-mix(in srgb, var(--accent) 88%, #ffffff);
+  border-color: var(--accent);
+}
+
+/* ---------- Top chrome: slim, flat underline tabs */
+body.in-practice header.app {
+  min-height: 36px;
+  padding: 0 10px;
+  gap: 8px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+body.in-practice header.app nav.tabs button {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  height: 36px;
+  padding: 0 10px;
+  color: var(--muted);
+}
+body.in-practice header.app nav.tabs button[aria-current='page'] {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+
+/* ---------- Practice top terminal bar (44px) */
+.toolbar {
+  min-height: 44px;
+  padding: 0 10px;
+  gap: 4px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+.toolbar > button,
+.toolbar .tb-split button,
+.toolbar .sim-toggle {
+  font-size: 11px;
+  padding: 0 6px;
+}
+.toolbar .tf-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+}
+.toolbar .tf-switcher button {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 0;
+  border-radius: var(--r-sm);
+  color: var(--muted);
+  background: transparent;
+}
+.toolbar .tf-switcher button[aria-pressed='true'] {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 0;
+}
+.toolbar .replay {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  height: 30px;
+  padding: 2px;
+  gap: 1px;
+}
+.toolbar .replay button,
+.toolbar .replay select {
+  height: 24px;
+  font-size: 11px;
+  padding: 0 5px;
+}
+.toolbar input[type='datetime-local'] {
+  width: 122px;
+  max-width: 122px;
+  font-size: 11px;
+  padding: 0 4px;
+}
+
+/* Account KPI strip in top bar */
+.kpi-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 8px;
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  height: 28px;
+  flex-shrink: 0;
+}
+.kpi-item {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+  gap: 1px;
+}
+.kpi-k {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.kpi-v {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pnl-chip {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: var(--r);
+  font-size: 11px;
+  background: var(--bg);
+}
+
+@media (max-width: 1480px) {
+  .toolbar strong {
+    max-width: 88px;
+  }
+  .toolbar .replay-state {
+    display: none;
+  }
+  .toolbar .tf-switcher button {
+    padding: 0 5px;
+  }
+  .kpi-strip {
+    gap: 8px;
+    padding: 0 6px;
+  }
+}
+@media (max-width: 1280px) {
+  .kpi-strip {
+    display: none;
+  }
+}
+@media (max-width: 1199px), (max-height: 520px) {
+  .toolbar .tf-switcher {
+    display: none;
+  }
+}
+
+/* ---------- Left vertical tool rail (44px desktop) */
+.left-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 44px;
+  flex: 0 0 44px;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  padding: 6px 0;
+  gap: 4px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  z-index: 5;
+}
+.left-rail::-webkit-scrollbar {
+  display: none;
+}
+.left-rail .drawing-palette {
+  position: static;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  padding: 0;
+  gap: 3px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.left-rail .drawing-palette:not(.collapsed) {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+}
+.left-rail .drawing-palette-tools {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+.left-rail .drawing-palette button {
+  width: 34px;
+  height: 32px;
+  min-width: 34px;
+  min-height: 32px;
+  padding: 0;
+  justify-content: center;
+  border-radius: var(--r);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.left-rail .drawing-palette button:hover:not(:disabled) {
+  background: var(--panel-2);
+  color: var(--text);
+  border-color: transparent;
+}
+.left-rail .drawing-palette button[aria-pressed='true'],
+.left-rail .drawing-palette button.active-tool {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.left-rail .drawing-palette .pal-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.left-rail .drawing-palette-clear {
+  margin-top: 4px;
+  border-top: 1px solid var(--border) !important;
+  border-radius: 0 !important;
+  padding-top: 4px !important;
+  color: var(--down) !important;
+}
+
+@media (max-width: 899px), (max-height: 520px) {
+  .left-rail {
+    display: contents;
+  }
+  .left-rail .drawing-palette {
+    position: absolute;
+    width: auto;
+  }
+  .left-rail .drawing-palette .pal-label {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
+  }
+}
+
+/* ---------- Center main canvas & chart-head inline quick-trade */
+.chart-cell .chart-head {
+  min-height: 34px;
+  padding: 2px 10px;
+  gap: 8px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+.chart-cell .chart-head .quick-trade {
+  position: static;
+  transform: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.chart-cell .chart-head .quick-trade button {
+  height: 24px;
+  min-height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: var(--r-sm);
+}
+.chart-cell .chart-head .quick-trade .qt-sell {
+  background: color-mix(in srgb, var(--down) 18%, var(--panel-2));
+  border-color: color-mix(in srgb, var(--down) 50%, var(--border));
+  color: var(--down);
+}
+.chart-cell .chart-head .quick-trade .qt-buy {
+  background: color-mix(in srgb, var(--up) 18%, var(--panel-2));
+  border-color: color-mix(in srgb, var(--up) 50%, var(--border));
+  color: var(--up);
+}
+.chart-cell .chart-head .quick-trade .qt-qty {
+  width: 38px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 3px;
+  font-size: 11px;
+  text-align: center;
+}
+.chart-cell .chart-head .quick-trade .qt-step {
+  width: 22px;
+  padding: 0;
+}
+.chart-cell .chart-head .quick-trade .qt-spread {
+  font-size: 10px;
+  color: var(--muted);
+  padding: 0 2px;
+}
+.chart-cell .chart-head .quick-trade .qt-pos {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 4px;
+  padding-left: 6px;
+  border-left: 1px solid var(--border);
+}
+.chart-cell .chart-head .quick-trade .qt-pos[hidden] {
+  display: none;
+}
+@media (max-width: 1199px) {
+  .chart-cell .chart-head .quick-trade {
+    display: none;
+  }
+}
+
+/* Clean OHLC legend top-left inside chart body (no collision!) */
+@media (min-width: 900px) and (min-height: 521px) {
+  .ohlc-legend,
+  .chart-cell + .chart-cell .ohlc-legend {
+    top: 6px;
+    left: 10px;
+    transform: none;
+    background: color-mix(in srgb, var(--chart-bg) 82%, transparent);
+    font-size: 11px;
+  }
+  .charts.split .chart-cell + .chart-cell .chart-head {
+    padding-left: 68px;
+  }
+}
+
+/* ---------- Right fixed-width Order Ticket (312px desktop, hairline panes) */
+@media (min-width: 900px) {
+  .side {
+    width: 312px;
+    padding: 0;
+    gap: 0;
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+  }
+  .side .card {
+    background: transparent;
+    border: 0;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    padding: 8px 12px;
+  }
+  .side .card h3 {
+    margin-bottom: 6px;
+  }
+  .side .risk-preview-wrap {
+    margin-top: 4px;
+    font-size: 11px;
+  }
+  .side .risk-preview-wrap .risk-sides h4 {
+    margin: 4px 0 2px;
+    font-size: 11px;
+  }
+  .side .risk-preview-wrap p {
+    margin: 2px 0;
+  }
+  .side .extra {
+    gap: 0 !important;
+  }
+}
+@media (min-width: 900px) and (max-width: 1199px) {
+  .side {
+    width: 284px;
+  }
+}
+@media (min-width: 900px) and (max-width: 1199px) and (max-height: 820px) {
+  [data-testid='order-ticket'] > :nth-last-child(2),
+  [data-testid='order-ticket'] > :last-child {
+    position: static;
+    padding: 0;
+    background: transparent;
+  }
+}
+
+/* Order type segmented tabs: flat bottom-border indicator */
+.side .seg {
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  gap: 2px;
+}
+.side .seg button {
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 12px;
+}
+.side .seg button[aria-pressed='true'] {
+  background: transparent;
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+
+/* Risk-% presets row */
+.risk-pct-presets {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  margin-top: 4px;
+}
+.risk-pct-presets button {
+  height: 22px;
+  min-height: 22px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+}
+.risk-pct-presets button:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+/* Live Est. SL / Est. TP / R:R summary bar */
+.ticket-live-est {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-top: 8px;
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+}
+.ticket-live-est .est-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ticket-live-est .est-k {
+  font-size: 10px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.ticket-live-est .est-v {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ticket-pos-actions button {
+  height: 30px;
+  font-size: 12px;
+  background: var(--bg);
+}
+
+/* ---------- Bottom collapsible dock (220px expanded on desktop) */
+.bottom {
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+}
+@media (min-width: 900px) and (min-height: 521px) {
+  .bottom.expanded {
+    height: 220px;
+  }
+}
+.bottom .tabbar {
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+.bottom .tabbar button {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 500;
+}
+.bottom .tabbar button[aria-selected='true'] {
+  background: transparent;
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+.bottom .tabpanel {
+  padding: 0 10px 8px;
+}
+.bottom .tabpanel table.data thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel);
+}
+.bottom .tabpanel table.data th {
+  padding: 6px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  border-bottom: 1px solid var(--border);
+}
+.bottom .tabpanel table.data td {
+  padding: 5px 6px;
+  font-size: 12px;
+}

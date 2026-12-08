@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Bottom panel: tabs for trades, fills and (later) statistics and export.
 
-import { sessionStats, type Trade } from '@candledrill/core';
+import { sessionEquity, sessionStats, unrealizedPnl, type Trade } from '@candledrill/core';
 import {
   BROWSER_BACKEND,
   downloadApi,
@@ -118,7 +118,57 @@ export const tradesTab: BottomTab = {
         ),
       );
     panel.replaceChildren(
-      el('table', { class: 'data', 'data-testid': 'trades-table' }, head, ...rows),
+      el(
+        'table',
+        { class: 'data', 'data-testid': 'trades-table' },
+        el('thead', {}, head),
+        el('tbody', {}, ...rows),
+      ),
+    );
+  },
+};
+
+export const positionsTab: BottomTab = {
+  key: 'pr.position',
+  id: 'positions',
+  render(panel, s, state) {
+    const tr = state.trading;
+    const pos = tr.position;
+    if (!pos) {
+      panel.replaceChildren(el('p', { class: 'muted' }, t('pr.flat')));
+      return;
+    }
+    const upnl = unrealizedPnl(tr, s.pointValue);
+    const equity = sessionEquity(s, state);
+    const head = el(
+      'tr',
+      {},
+      el('th', {}, t('col.side')),
+      el('th', { class: 'num' }, t('col.qty')),
+      el('th', { class: 'num' }, t('pr.avg')),
+      el('th', { class: 'num' }, t('col.price')),
+      el('th', { class: 'num' }, t('pr.unrealized')),
+      el('th', { class: 'num' }, t('pr.realized')),
+      el('th', { class: 'num' }, t('pr.equity')),
+    );
+    const row = el(
+      'tr',
+      {},
+      el('td', { class: pos.qty > 0 ? 'up' : 'down' }, t(pos.qty > 0 ? 'pr.long' : 'pr.short')),
+      el('td', { class: 'num' }, String(Math.abs(pos.qty))),
+      el('td', { class: 'num' }, fmtPrice(pos.avgPrice, s.tickSize)),
+      el('td', { class: 'num' }, fmtPrice(tr.lastClose, s.tickSize)),
+      el('td', { class: `num ${signClass(upnl)}` }, fmtMoney(upnl)),
+      el('td', { class: `num ${signClass(tr.realizedPnl)}` }, fmtMoney(tr.realizedPnl)),
+      el('td', { class: 'num' }, fmtMoney(equity)),
+    );
+    panel.replaceChildren(
+      el(
+        'table',
+        { class: 'data', 'data-testid': 'positions-table' },
+        el('thead', {}, head),
+        el('tbody', {}, row),
+      ),
     );
   },
 };
@@ -152,7 +202,9 @@ export const fillsTab: BottomTab = {
           el('td', {}, orderRoleText(f.role)),
         ),
       );
-    panel.replaceChildren(el('table', { class: 'data' }, head, ...rows));
+    panel.replaceChildren(
+      el('table', { class: 'data' }, el('thead', {}, head), el('tbody', {}, ...rows)),
+    );
   },
 };
 
@@ -381,6 +433,7 @@ export class BottomPanel {
     // Badge counts: closed trades and working orders, so a folded panel still informs.
     if (this.last) {
       const counts: Record<string, number> = {
+        positions: this.last.st.trading.position ? 1 : 0,
         trades: this.last.st.trading.trades.length,
         orders: this.last.st.trading.orders.filter((o) => o.status === 'working').length,
         fills: this.last.st.trading.fills.length,
