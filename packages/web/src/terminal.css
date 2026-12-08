@@ -396,6 +396,91 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
   }
 }
 
+/* ---------- 4-zone desktop Grid: left+center (rail+chart over bottom dock) | full-height right ticket */
+@media (min-width: 900px) and (min-height: 521px) {
+  .workspace {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr) 18px 312px;
+    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'rail chart toggle side'
+      'bottom bottom toggle side';
+    min-height: 0;
+    min-width: 0;
+  }
+  .workspace.side-collapsed {
+    grid-template-columns: 44px minmax(0, 1fr) 18px 0px;
+  }
+  .left-rail {
+    grid-area: rail;
+    min-height: 0;
+  }
+  .chart-col {
+    grid-area: chart;
+    min-width: 0;
+    min-height: 0;
+  }
+  .bottom {
+    grid-area: bottom;
+    min-width: 0;
+  }
+  .side-toggle {
+    grid-area: toggle;
+    width: 18px;
+    height: auto;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    border-left: 1px solid var(--border);
+    border-radius: 0;
+    background: var(--panel);
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .side-toggle:hover:not(:disabled) {
+    background: var(--panel-2);
+    color: var(--text);
+    border-color: var(--border);
+  }
+  .side {
+    grid-area: side;
+    width: 312px;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+}
+@media (min-width: 900px) and (max-width: 1199px) and (min-height: 521px) {
+  .workspace {
+    grid-template-columns: 44px minmax(0, 1fr) 18px 284px;
+  }
+  .workspace.side-collapsed {
+    grid-template-columns: 44px minmax(0, 1fr) 18px 0px;
+  }
+  .side {
+    width: 284px;
+  }
+}
+@media (max-width: 899px), (max-height: 520px) {
+  .workspace {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+  }
+  .chart-col {
+    flex: 1;
+    min-height: 0;
+  }
+  .trade-bar,
+  .bottom {
+    flex-shrink: 0;
+  }
+}
+
 /* ---------- Right fixed-width Order Ticket (312px desktop, hairline panes) */
 @media (min-width: 900px) {
   .side {
@@ -416,8 +501,15 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
     margin-bottom: 6px;
   }
   .side .risk-preview-wrap {
-    margin-top: 4px;
+    margin-top: 6px;
     font-size: 11px;
+  }
+  .side .risk-preview-wrap > summary::before {
+    content: '▸ ';
+    color: var(--muted);
+  }
+  .side .risk-preview-wrap[open] > summary::before {
+    content: '▾ ';
   }
   .side .risk-preview-wrap .risk-sides h4 {
     margin: 4px 0 2px;

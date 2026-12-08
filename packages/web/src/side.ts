@@ -51,7 +51,7 @@ export class SidePanel {
   readonly ordersSection: HTMLElement;
   private readonly riskBox: HTMLElement;
   private readonly riskExpanded = new Map<string, boolean>();
-  private riskOpen = localStorage.getItem('candledrill.riskPreviewOpen') !== '0';
+  private riskOpen = localStorage.getItem('candledrill.riskPreviewOpen') === '1';
   private readonly positionBox: HTMLElement;
   readonly extra: HTMLElement;
   private settings: SessionSettings | undefined;

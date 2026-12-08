@@ -561,7 +561,6 @@ export class PracticeView {
       sideToggle.title = t(key);
       sideToggle.setAttribute('aria-label', t(key));
     });
-    const workspace = el('div', { class: 'workspace' }, this.leftRail!, chartCol, sideToggle, side);
     const bottom = el('div', { class: 'bottom', 'data-testid': 'bottom' });
     const summary = el('section', {
       class: 'completion-summary',
@@ -573,7 +572,17 @@ export class PracticeView {
     jumpLabel.hidden = this.blindHidden;
     jumpBtn.hidden = this.blindHidden;
     const tradeBar = this.buildTradeBar();
-    this.root.replaceChildren(banner, revealBanner, toolbar, summary, workspace, tradeBar, bottom);
+    const workspace = el(
+      'div',
+      { class: 'workspace' },
+      this.leftRail!,
+      chartCol,
+      tradeBar,
+      bottom,
+      sideToggle,
+      side,
+    );
+    this.root.replaceChildren(banner, revealBanner, toolbar, summary, workspace);
     this.els = {
       summary,
       banner,
