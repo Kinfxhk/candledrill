@@ -34,6 +34,7 @@ export interface SideActions {
   cancel(orderId: number): Promise<void>;
   modify(orderId: number, change: OrderChange): Promise<void>;
   flatten(): Promise<void>;
+  reverse?: () => Promise<void>;
 }
 
 export class SidePanel {
@@ -50,7 +51,7 @@ export class SidePanel {
   readonly ordersSection: HTMLElement;
   private readonly riskBox: HTMLElement;
   private readonly riskExpanded = new Map<string, boolean>();
-  private riskOpen = localStorage.getItem('candledrill.riskPreviewOpen') !== '0';
+  private riskOpen = localStorage.getItem('candledrill.riskPreviewOpen') === '1';
   private readonly positionBox: HTMLElement;
   readonly extra: HTMLElement;
   private settings: SessionSettings | undefined;
@@ -58,6 +59,9 @@ export class SidePanel {
   private buyBtn: HTMLButtonElement;
   private sellBtn: HTMLButtonElement;
   private flattenBtn: HTMLButtonElement;
+  private reverseBtn: HTMLButtonElement;
+  private readonly liveEst: HTMLElement;
+  private readonly riskPctPresets: HTMLElement;
   private readonly dialog: HTMLDialogElement;
   private readonly dialogOrderId: HTMLElement;
   private readonly dialogPrice: HTMLInputElement;
@@ -137,9 +141,27 @@ export class SidePanel {
       { type: 'button', 'data-i18n': 'pr.flatten', 'data-testid': 'btn-flatten' },
       t('pr.flatten'),
     );
+    this.reverseBtn = el('button', { type: 'button', 'data-testid': 'btn-reverse' }, 'Reverse');
     this.buyBtn.addEventListener('click', () => void this.submit('buy'));
     this.sellBtn.addEventListener('click', () => void this.submit('sell'));
     this.flattenBtn.addEventListener('click', () => void this.actions.flatten());
+    this.reverseBtn.addEventListener('click', () => void this.actions.reverse?.());
+
+    this.liveEst = el('div', { class: 'ticket-live-est num', 'data-testid': 'ticket-live-est' });
+    this.riskPctPresets = el('div', {
+      class: 'risk-pct-presets',
+      'data-testid': 'risk-pct-presets',
+    });
+    for (const pct of [0.5, 1, 2]) {
+      const b = el(
+        'button',
+        { type: 'button', class: 'small ghost', 'data-testid': `risk-pct-${pct}` },
+        `${pct}%`,
+      );
+      b.title = `Size by ${pct}% equity risk`;
+      b.addEventListener('click', () => this.applyRiskPercent(pct));
+      this.riskPctPresets.append(b);
+    }
 
     this.riskBox = el('div', {
       'data-testid': 'risk-preview',
@@ -154,7 +176,7 @@ export class SidePanel {
 
     const ticket = el(
       'section',
-      { class: 'card', 'aria-labelledby': 'h-ticket', 'data-testid': 'order-ticket' },
+      { class: 'card ticket-pane', 'aria-labelledby': 'h-ticket', 'data-testid': 'order-ticket' },
       el('h3', { id: 'h-ticket', 'data-i18n': 'pr.ticket' }, t('pr.ticket')),
       seg,
       el(
@@ -164,12 +186,14 @@ export class SidePanel {
         this.priceRow,
       ),
       this.presets,
+      this.riskPctPresets,
       el(
         'div',
         { class: 'grid2', style: 'margin-top:6px' },
         label('pr.sl', this.sl),
         label('pr.tp', this.tp),
       ),
+      this.liveEst,
       el(
         'details',
         { class: 'hint-disclosure' },
@@ -181,10 +205,19 @@ export class SidePanel {
         el('p', { class: 'muted small', 'data-i18n': 'pr.bracketHint' }, t('pr.bracketHint')),
       ),
       this.riskBox,
-      el('div', { class: 'grid2', style: 'margin-top:10px' }, this.buyBtn, this.sellBtn),
-      el('div', { style: 'margin-top:6px' }, this.flattenBtn),
+      el(
+        'div',
+        { class: 'grid2 ticket-actions', style: 'margin-top:8px' },
+        this.buyBtn,
+        this.sellBtn,
+      ),
+      el(
+        'div',
+        { class: 'grid2 ticket-pos-actions', style: 'margin-top:6px' },
+        this.flattenBtn,
+        this.reverseBtn,
+      ),
     );
-    this.flattenBtn.style.width = '100%';
     this.positionBox = el('dl', { class: 'kv', 'data-testid': 'position' });
     const position = el(
       'section',
@@ -384,9 +417,72 @@ export class SidePanel {
     };
   }
 
+  private applyRiskPercent(pct: number): void {
+    if (!this.settings || !this.state) return;
+    const slTicks = Number(this.sl.value);
+    if (!Number.isFinite(slTicks) || slTicks <= 0) {
+      this.sl.focus();
+      return;
+    }
+    const equity = sessionEquity(this.settings, this.state);
+    if (equity <= 0) return;
+    const riskPerContract =
+      slTicks * this.settings.tickSize * this.settings.pointValue +
+      this.settings.commissionPerContract * 2 +
+      this.settings.slippageTicks * this.settings.tickSize * this.settings.pointValue;
+    if (riskPerContract <= 0) return;
+    const contracts = Math.max(
+      1,
+      Math.min(10000, Math.floor((equity * (pct / 100)) / riskPerContract)),
+    );
+    this.setQty(contracts);
+  }
+
   private renderRisk(): void {
     if (!this.settings || !this.state) return;
     const settings = this.settings;
+    // Live compact Est. PnL & R:R strip (works even when a position is open if SL/TP are filled)
+    const slT = Number(this.sl.value);
+    const tpT = Number(this.tp.value);
+    const q = this.qtyValue();
+    const tickVal = settings.tickSize * settings.pointValue;
+    const fees = settings.commissionPerContract * 2 * q;
+    const estLoss = Number.isFinite(slT) && slT > 0 ? -(slT * tickVal * q + fees) : null;
+    const estWin = Number.isFinite(tpT) && tpT > 0 ? Math.max(0, tpT * tickVal * q - fees) : null;
+    const rr =
+      estLoss !== null && estWin !== null && estLoss < 0
+        ? estWin / Math.abs(estLoss)
+        : Number.isFinite(slT) && slT > 0 && Number.isFinite(tpT) && tpT > 0
+          ? tpT / slT
+          : null;
+    this.liveEst.replaceChildren(
+      el(
+        'div',
+        { class: 'est-item' },
+        el('span', { class: 'est-k' }, 'Est. SL'),
+        el(
+          'span',
+          { class: `est-v ${estLoss !== null ? 'down' : 'muted'}` },
+          estLoss !== null ? fmtMoney(estLoss) : '–',
+        ),
+      ),
+      el(
+        'div',
+        { class: 'est-item' },
+        el('span', { class: 'est-k' }, 'Est. TP'),
+        el(
+          'span',
+          { class: `est-v ${estWin !== null ? 'up' : 'muted'}` },
+          estWin !== null ? fmtMoney(estWin) : '–',
+        ),
+      ),
+      el(
+        'div',
+        { class: 'est-item' },
+        el('span', { class: 'est-k' }, 'R:R'),
+        el('span', { class: 'est-v' }, rr !== null ? `${fmtNum(rr, 2)}R` : '–'),
+      ),
+    );
     // `toggle` is queued, so a ticket edit can re-render before `riskOpen` updates
     // and collapse a preview the user just expanded. Sample the live element.
     const currentWrap = this.riskBox.querySelector<HTMLDetailsElement>('details.risk-preview-wrap');
@@ -577,6 +673,7 @@ export class SidePanel {
     this.sellBtn.disabled = locked;
     // At the end of the data no later bar exists to fill a flatten order (keep-open policy).
     this.flattenBtn.disabled = state.status === 'finished';
+    this.reverseBtn.disabled = locked || !state.trading.position;
     const tr = state.trading;
     const upnl = unrealizedPnl(tr, settings.pointValue);
     const equity = sessionEquity(settings, state);
