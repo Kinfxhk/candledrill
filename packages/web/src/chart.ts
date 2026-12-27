@@ -162,6 +162,133 @@ export function bracketMarkerSize(coarse: boolean): { w: number; h: number } {
   return coarse ? { w: 88, h: 44 } : { w: 72, h: 28 };
 }
 
+export interface BracketMarkerInput {
+  orderId: number;
+  role: 'stop-loss' | 'take-profit';
+  lineY: number;
+  width: number;
+  height: number;
+}
+
+export interface BracketMarkerPlacement {
+  orderId: number;
+  x: number;
+  top: number;
+  centerY: number;
+  lineY: number;
+  width: number;
+  height: number;
+  staggered: boolean;
+}
+
+/**
+ * Resolve overlapping protective SL/TP marker boxes near the price axis.
+ * Uses cluster-centered vertical separation first (minimum displacement, keeps each pill on the
+ * natural side of its price line), and falls back to horizontal column staggering only when the
+ * plot is too short to stack all markers vertically.
+ */
+export function layoutBracketMarkers(
+  items: readonly BracketMarkerInput[],
+  plotW: number,
+  plotH: number,
+  coarse: boolean,
+): BracketMarkerPlacement[] {
+  if (items.length === 0) return [];
+  const rightPad = 12;
+  const gapY = coarse ? 6 : 4;
+  const padTop = 6;
+  const padBottom = 6;
+  const colGap = 6;
+  const availH = Math.max(0, plotH - padTop - padBottom);
+  const sorted = [...items].sort((a, b) => {
+    if (a.lineY !== b.lineY) return a.lineY - b.lineY;
+    if (a.role !== b.role) return a.role === 'take-profit' ? -1 : 1;
+    return a.orderId - b.orderId;
+  });
+
+  const totalNeeded =
+    sorted.reduce((sum, item) => sum + item.height, 0) + Math.max(0, sorted.length - 1) * gapY;
+
+  if (totalNeeded <= availH) {
+    interface Cluster {
+      items: BracketMarkerInput[];
+      totalH: number;
+      meanY: number;
+      top: number;
+    }
+    const maxTopFor = (h: number) => Math.max(padTop, plotH - padBottom - h);
+    const makeCluster = (list: BracketMarkerInput[]): Cluster => {
+      const totalH = list.reduce((s, it) => s + it.height, 0) + Math.max(0, list.length - 1) * gapY;
+      const meanY = list.reduce((s, it) => s + it.lineY, 0) / list.length;
+      const rawTop = meanY - totalH / 2;
+      return {
+        items: list,
+        totalH,
+        meanY,
+        top: Math.max(padTop, Math.min(maxTopFor(totalH), rawTop)),
+      };
+    };
+
+    const clusters: Cluster[] = [];
+    for (const item of sorted) {
+      let current = makeCluster([item]);
+      while (clusters.length > 0) {
+        const prev = clusters[clusters.length - 1]!;
+        if (prev.top + prev.totalH + gapY <= current.top) break;
+        clusters.pop();
+        current = makeCluster([...prev.items, ...current.items]);
+      }
+      clusters.push(current);
+    }
+
+    const out: BracketMarkerPlacement[] = [];
+    for (const c of clusters) {
+      let y = c.top;
+      for (const item of c.items) {
+        out.push({
+          orderId: item.orderId,
+          x: Math.max(4, plotW - item.width - rightPad),
+          top: y,
+          centerY: y + item.height / 2,
+          lineY: item.lineY,
+          width: item.width,
+          height: item.height,
+          staggered: false,
+        });
+        y += item.height + gapY;
+      }
+    }
+    return out;
+  }
+
+  // Fallback for very short plots: assign rightmost non-overlapping column per marker.
+  const columns: { top: number; bottom: number }[][] = [];
+  const maxW = Math.max(...sorted.map((it) => it.width));
+  return sorted.map((item) => {
+    const maxTop = Math.max(padTop, plotH - padBottom - item.height);
+    const top = Math.max(padTop, Math.min(maxTop, item.lineY - item.height / 2));
+    const bottom = top + item.height;
+    let colIdx = 0;
+    for (; colIdx < columns.length; colIdx++) {
+      const col = columns[colIdx]!;
+      const collides = col.some((box) => top < box.bottom + gapY && bottom + gapY > box.top);
+      if (!collides) break;
+    }
+    if (!columns[colIdx]) columns[colIdx] = [];
+    columns[colIdx]!.push({ top, bottom });
+    return {
+      orderId: item.orderId,
+      x: Math.max(4, plotW - rightPad - item.width - colIdx * (maxW + colGap)),
+      top,
+      centerY: top + item.height / 2,
+      lineY: item.lineY,
+      width: item.width,
+      height: item.height,
+      staggered: colIdx > 0,
+    };
+  });
+}
+
 export interface MarkerSpec {
   time: number; // real (unshifted) Unix seconds, already snapped to this chart's bars
   side: 'buy' | 'sell';
@@ -361,6 +488,8 @@ export class PriceChart {
     priceLine: IPriceLine;
     handle: SVGRectElement | null;
     label: SVGTextElement | null;
+    connector: SVGPathElement | null;
+    anchorDot: SVGCircleElement | null;
   } | null = null;
   private barContextTimer: ReturnType<typeof setTimeout> | undefined;
   private barHoldStart: { x: number; y: number; target: Element | null } | null = null;
@@ -678,13 +807,17 @@ export class PriceChart {
     this.orderLineSpecs = [...lines];
     this.orderLineById.clear();
     this.priceLines = lines.map((l) => {
+      // Protective SL/TP orders draw an interactive SVG pill on the plot; omit Lightweight
+      // Charts' built-in title box so it never peeks out behind or collides with the pill.
+      const hasBracketPill =
+        l.orderId !== undefined && (l.role === 'stop-loss' || l.role === 'take-profit');
       const pl = this.candles.createPriceLine({
         price: l.price,
         color: l.color,
         lineWidth: (l.lineWidth ?? 1) as 1 | 2 | 3 | 4,
         lineStyle: l.dashed ? LineStyle.Dashed : LineStyle.Solid,
         axisLabelVisible: l.axisLabel !== false,
-        title: l.title,
+        title: hasBracketPill ? '' : l.title,
       });
       if (l.orderId !== undefined) this.orderLineById.set(l.orderId, pl);
       return pl;
@@ -848,7 +981,8 @@ export class PriceChart {
     const orderPts = this.orderLineSpecs.map((l) =>
       l.orderId === undefined ? null : this.yOf(l.price),
     );
-    const sig = `${w}|${this.selected}|${JSON.stringify(pts)}|${this.drag ? JSON.stringify(this.drawings) : ''}|${JSON.stringify(orderPts)}|${this.orderDrag?.orderId ?? ''}|${JSON.stringify(this.pendingAnchor)}|${JSON.stringify(this.crosshair)}`;
+    const h = this.overlay.clientHeight;
+    const sig = `${w}|${h}|${this.selected}|${JSON.stringify(pts)}|${this.drag ? JSON.stringify(this.drawings) : ''}|${JSON.stringify(orderPts)}|${this.orderDrag?.orderId ?? ''}|${JSON.stringify(this.pendingAnchor)}|${JSON.stringify(this.crosshair)}`;
     if (sig === this.overlaySig) return;
     this.overlaySig = sig;
     const nodes: SVGElement[] = [];
@@ -1234,13 +1368,42 @@ export class PriceChart {
     g.append(...nodes);
     const orderGroup = svg('g', { class: 'order-handles' });
     const coarse = this.coarsePointer();
+    const size = bracketMarkerSize(coarse);
+    const plotH = Math.max(40, this.overlay.clientHeight - this.chart.timeScale().height());
+    const bracketSpecs: {
+      spec: PriceLineSpec;
+      orderId: number;
+      role: 'stop-loss' | 'take-profit';
+      labelText: string;
+      input: BracketMarkerInput;
+    }[] = [];
     for (const spec of this.orderLineSpecs) {
       const orderId = spec.orderId;
       if (orderId === undefined) continue;
       const y = this.yOf(spec.price);
       if (y === null) continue;
       if (spec.role === 'stop-loss' || spec.role === 'take-profit') {
-        orderGroup.append(this.bracketMarker(spec, orderId, y, plotW, coarse));
+        const labelText = bracketMarkerLabel(
+          spec.role,
+          spec.price,
+          spec.reference ?? spec.price,
+          this.tick,
+        );
+        const charW = coarse ? 8.2 : 7.4;
+        const width = Math.max(size.w, Math.ceil(labelText.length * charW + 16));
+        bracketSpecs.push({
+          spec,
+          orderId,
+          role: spec.role,
+          labelText,
+          input: {
+            orderId,
+            role: spec.role,
+            lineY: y,
+            width,
+            height: size.h,
+          },
+        });
         continue;
       }
       const h = svg('rect', {
@@ -1257,6 +1420,20 @@ export class PriceChart {
       });
       h.addEventListener('pointerdown', (ev) => this.startOrderDrag(ev, orderId));
       orderGroup.append(h);
+    }
+    const placements = layoutBracketMarkers(
+      bracketSpecs.map((b) => b.input),
+      plotW,
+      plotH,
+      coarse,
+    );
+    const specByOrder = new Map(bracketSpecs.map((b) => [b.orderId, b]));
+    for (const place of placements) {
+      const item = specByOrder.get(place.orderId);
+      if (!item) continue;
+      orderGroup.append(
+        this.bracketMarker(item.spec, item.orderId, item.labelText, place, plotW, coarse),
+      );
     }
     this.overlay.replaceChildren(defs, g, orderGroup);
   }
@@ -1350,7 +1527,13 @@ export class PriceChart {
     const label = this.overlay.querySelector(
       `g[data-order-id="${orderId}"] text`,
     ) as SVGTextElement | null;
-    this.orderDrag = { orderId, startPrice, priceLine, handle, label };
+    const connector = this.overlay.querySelector(
+      `g[data-order-id="${orderId}"] path.bracket-marker-link`,
+    ) as SVGPathElement | null;
+    const anchorDot = this.overlay.querySelector(
+      `g[data-order-id="${orderId}"] circle.bracket-marker-dot`,
+    ) as SVGCircleElement | null;
+    this.orderDrag = { orderId, startPrice, priceLine, handle, label, connector, anchorDot };
     this.overlay.classList.add('dragging');
     let moved = false;
     let settled = false;
@@ -1381,6 +1564,8 @@ export class PriceChart {
           drag.label.textContent = bracketMarkerLabel(spec.role, p, spec.reference ?? p, this.tick);
         }
       }
+      if (drag.connector) drag.connector.setAttribute('visibility', 'hidden');
+      if (drag.anchorDot) drag.anchorDot.setAttribute('visibility', 'hidden');
     };
     const cancel = () => {
       if (settled) return;
@@ -1725,14 +1910,12 @@ export class PriceChart {
   private bracketMarker(
     spec: PriceLineSpec,
     orderId: number,
-    y: number,
+    labelText: string,
+    place: BracketMarkerPlacement,
     plotW: number,
     coarse: boolean,
   ): SVGGElement {
     const role = spec.role === 'take-profit' ? 'take-profit' : 'stop-loss';
-    const size = bracketMarkerSize(coarse);
-    const x = Math.max(4, plotW - size.w - 22);
-    const top = Math.max(2, y - size.h / 2);
     const g = svg('g', {
       class: 'bracket-marker',
       'data-testid': role === 'stop-loss' ? 'bracket-stop' : 'bracket-target',
@@ -1742,27 +1925,52 @@ export class PriceChart {
     g.setAttribute('role', 'slider');
     g.setAttribute('aria-orientation', 'vertical');
     g.setAttribute('aria-label', t(role === 'stop-loss' ? 'pr.dragStop' : 'pr.dragTarget'));
+    const tip = svg('title', {});
+    const distPart = labelText.split(' ')[1];
+    tip.textContent = distPart ? `${spec.title} (${distPart})` : spec.title;
+    g.append(tip);
+
+    // When collision avoidance nudges or staggers the pill away from its true price line,
+    // connect the pill cleanly back to the right edge of its dashed line.
+    if (Math.abs(place.centerY - place.lineY) > 1.5 || place.staggered) {
+      const startX = place.x + place.width;
+      const endX = Math.max(startX + 4, plotW - 3);
+      const midX = startX + Math.min(6, Math.max(2, (endX - startX) / 2));
+      const d = `M${startX} ${place.centerY} L${midX} ${place.centerY} L${midX} ${place.lineY} L${endX} ${place.lineY}`;
+      g.append(
+        svg('path', {
+          d,
+          stroke: spec.color,
+          class: 'bracket-marker-link',
+        }),
+        svg('circle', {
+          cx: endX,
+          cy: place.lineY,
+          r: 2.2,
+          fill: spec.color,
+          class: 'bracket-marker-dot',
+        }),
+      );
+    }
+
     const hit = svg('rect', {
-      x,
-      y: top,
-      width: size.w,
-      height: size.h,
-      rx: 6,
+      x: place.x,
+      y: place.top,
+      width: place.width,
+      height: place.height,
+      rx: 5,
       fill: spec.color,
-      stroke: this.theme.text,
-      'stroke-width': 1,
       class: 'bracket-marker-hit',
       'data-order-id': String(orderId),
     });
-    const reference = spec.reference ?? spec.price;
     const label = svg('text', {
-      x: x + size.w / 2,
-      y: top + size.h / 2,
+      x: place.x + place.width / 2,
+      y: place.centerY,
       'text-anchor': 'middle',
       'dominant-baseline': 'central',
-      'font-size': coarse ? 13 : 11,
+      'font-size': coarse ? 13 : 12,
     });
-    label.textContent = bracketMarkerLabel(role, spec.price, reference, this.tick);
+    label.textContent = labelText;
     g.append(hit, label);
     g.addEventListener('pointerdown', (ev) => {
       ev.preventDefault();

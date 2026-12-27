@@ -85,38 +85,149 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
   border-bottom-color: var(--accent);
 }
 
-/* ---------- Practice top terminal bar (44px) */
+/* ---------- Practice top terminal bar (46px) */
 .toolbar {
-  min-height: 44px;
+  min-height: 46px;
   padding: 0 10px;
-  gap: 4px;
+  gap: 6px;
   background: var(--panel);
   border-bottom: 1px solid var(--border);
 }
-.toolbar > button,
-.toolbar .tb-split button,
-.toolbar .sim-toggle {
+.toolbar .tb-identity {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  min-width: 0;
+  max-width: 132px;
+  line-height: 1.15;
+  gap: 1px;
+}
+.toolbar .tb-identity strong {
+  font-size: 12.5px;
+  line-height: 1.2;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.toolbar .tb-identity .tb-symbol {
   font-size: 11px;
-  padding: 0 6px;
+  line-height: 1.15;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.toolbar .tb-identity .badge.blind {
+  align-self: flex-start;
+  font-size: 10.5px;
+  line-height: 1.2;
+  padding: 0 5px;
+}
+@media (min-width: 900px) and (min-height: 521px) {
+  .toolbar > button,
+  .toolbar .tb-tools button,
+  .toolbar .tb-jump button,
+  .toolbar .tb-split button,
+  .toolbar .sim-toggle button {
+    height: 30px;
+    font-size: 12px;
+    padding: 0 8px;
+  }
+  .toolbar .tb-tools {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+    height: 32px;
+  }
+  .toolbar .tb-tools button {
+    height: 26px;
+    padding: 0 7px;
+    border-color: transparent;
+    background: transparent;
+    color: var(--text);
+  }
+  .toolbar .tb-tools button:hover:not(:disabled) {
+    background: var(--panel-2);
+    border-color: var(--border);
+  }
+  .toolbar .tb-tools button[aria-pressed='true'] {
+    background: color-mix(in srgb, var(--accent) 16%, var(--panel-2));
+    border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+    color: var(--accent);
+  }
+}
+.toolbar .tb-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.toolbar .tb-tools .sim-toggle {
+  gap: 4px;
+}
+.toolbar .tb-tools .tb-link {
+  padding: 0 6px 0 4px;
+  border-left: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text);
+  gap: 4px;
+}
+.toolbar .tb-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 32px;
+  padding: 2px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+}
+.toolbar .tb-jump button {
+  height: 26px;
+  padding: 0 7px;
+  border-color: transparent;
+  background: var(--panel-2);
+}
+.toolbar .tb-jump button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.toolbar .tb-jump input[type='datetime-local'] {
+  width: 150px;
+  max-width: 150px;
+  height: 26px;
+  font-size: 12px;
+  padding: 0 5px;
+  border: 0;
+  background: transparent;
 }
 .toolbar .tf-switcher {
   display: inline-flex;
   align-items: center;
   gap: 1px;
+  height: 32px;
   padding: 2px;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: var(--r);
 }
 .toolbar .tf-switcher button {
-  height: 24px;
+  height: 26px;
   padding: 0 6px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   border: 0;
   border-radius: var(--r-sm);
   color: var(--muted);
   background: transparent;
+}
+.toolbar .tf-switcher button:hover:not(:disabled) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--panel-2) 65%, transparent);
 }
 .toolbar .tf-switcher button[aria-pressed='true'] {
   background: var(--panel-2);
@@ -127,21 +238,19 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: var(--r);
-  height: 30px;
+  height: 32px;
   padding: 2px;
-  gap: 1px;
+  gap: 2px;
 }
 .toolbar .replay button,
 .toolbar .replay select {
-  height: 24px;
-  font-size: 11px;
-  padding: 0 5px;
+  height: 26px;
+  font-size: 12px;
+  padding: 0 6px;
 }
-.toolbar input[type='datetime-local'] {
-  width: 122px;
-  max-width: 122px;
-  font-size: 11px;
-  padding: 0 4px;
+.toolbar .clock {
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 /* Account KPI strip in top bar */
@@ -152,7 +261,7 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
   padding: 0 8px;
   border-left: 1px solid var(--border);
   border-right: 1px solid var(--border);
-  height: 28px;
+  height: 30px;
   flex-shrink: 0;
 }
 .kpi-item {
@@ -162,29 +271,46 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
   gap: 1px;
 }
 .kpi-k {
-  font-size: 9px;
+  font-size: 10.5px;
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
   color: var(--muted);
 }
 .kpi-v {
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .pnl-chip {
   flex-shrink: 0;
-  height: 24px;
-  padding: 0 7px;
+  height: 28px;
+  padding: 0 9px;
   border-radius: var(--r);
-  font-size: 11px;
+  font-size: 12px;
   background: var(--bg);
 }
 
+/* On desktop wide enough for the KPI strip, omit duplicate P&L chip; fall back cleanly below. */
+@media (min-width: 1366px) {
+  .toolbar .pnl-chip {
+    display: none;
+  }
+}
+@media (max-width: 1599px) {
+  .toolbar .sim-note {
+    display: none;
+  }
+  .kpi-strip [data-testid='kpi-dd'] {
+    display: none;
+  }
+}
 @media (max-width: 1480px) {
-  .toolbar strong {
-    max-width: 88px;
+  .toolbar {
+    gap: 5px;
+  }
+  .toolbar .tb-identity {
+    max-width: 124px;
   }
   .toolbar .replay-state {
     display: none;
@@ -192,19 +318,74 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
   .toolbar .tf-switcher button {
     padding: 0 5px;
   }
-  .kpi-strip {
-    gap: 8px;
+  .toolbar .replay {
+    gap: 1px;
+  }
+  .toolbar .replay button,
+  .toolbar .replay select {
+    padding: 0 5px;
+  }
+  .toolbar .tb-tools {
+    gap: 2px;
+  }
+  .toolbar .tb-tools button {
     padding: 0 6px;
   }
-}
-@media (max-width: 1280px) {
+  .toolbar .tb-jump input[type='datetime-local'] {
+    width: 144px;
+    max-width: 144px;
+  }
   .kpi-strip {
+    gap: 8px;
+    padding: 0 7px;
+  }
+  /* When split mode adds "Link charts", hide top TF switcher since each chart pane has its own TF select. */
+  .toolbar.is-split .tf-switcher {
+    display: none;
+  }
+}
+@media (min-width: 1366px) and (max-width: 1400px) {
+  .toolbar .tb-identity {
+    max-width: 96px;
+  }
+  .toolbar .tf-switcher {
+    display: none;
+  }
+}
+@media (max-width: 1365px) {
+  .kpi-strip {
+    display: none;
+  }
+  .toolbar .tb-tools .tb-link {
     display: none;
   }
 }
 @media (max-width: 1199px), (max-height: 520px) {
   .toolbar .tf-switcher {
     display: none;
+  }
+}
+@media (max-width: 899px), (max-height: 520px) {
+  .toolbar .tb-identity {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 auto;
+    max-width: none;
+  }
+}
+@media (max-width: 767px) {
+  .toolbar .tb-identity .tb-symbol {
+    display: none;
+  }
+  .toolbar .tb-identity:not(:has([data-testid='blind-badge'])) {
+    display: none;
+  }
+}
+@media (max-height: 520px) and (max-width: 1199px) {
+  .toolbar .tb-identity {
+    display: none !important;
   }
 }
 
@@ -330,10 +511,10 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
   box-shadow: none;
 }
 .chart-cell .chart-head .quick-trade button {
-  height: 24px;
-  min-height: 24px;
+  height: 26px;
+  min-height: 26px;
   padding: 0 8px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   border-radius: var(--r-sm);
 }
@@ -348,21 +529,21 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
   color: var(--up);
 }
 .chart-cell .chart-head .quick-trade .qt-qty {
-  width: 38px;
-  height: 24px;
-  min-height: 24px;
-  padding: 0 3px;
-  font-size: 11px;
+  width: 42px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 4px;
+  font-size: 12px;
   text-align: center;
 }
 .chart-cell .chart-head .quick-trade .qt-step {
-  width: 22px;
+  width: 24px;
   padding: 0;
 }
 .chart-cell .chart-head .quick-trade .qt-spread {
-  font-size: 10px;
+  font-size: 11.5px;
   color: var(--muted);
-  padding: 0 2px;
+  padding: 0 3px;
 }
 .chart-cell .chart-head .quick-trade .qt-pos {
   display: inline-flex;
@@ -388,12 +569,44 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
     top: 6px;
     left: 10px;
     transform: none;
-    background: color-mix(in srgb, var(--chart-bg) 82%, transparent);
-    font-size: 11px;
+    background: color-mix(in srgb, var(--chart-bg) 86%, transparent);
+    font-size: 12px;
+    line-height: 18px;
+    padding: 1px 7px;
   }
   .charts.split .chart-cell + .chart-cell .chart-head {
     padding-left: 68px;
   }
+}
+
+/* Crisp on-chart SL/TP bracket markers & collision-avoidance connectors */
+svg.draw-overlay .bracket-marker-hit {
+  stroke: rgb(255 255 255 / 26%);
+  stroke-width: 1px;
+}
+svg.draw-overlay .bracket-marker:hover .bracket-marker-hit,
+svg.draw-overlay .bracket-marker:focus-visible .bracket-marker-hit {
+  stroke: #ffffff;
+  stroke-width: 1.5px;
+  filter: brightness(1.08);
+}
+svg.draw-overlay .bracket-marker text {
+  fill: #ffffff;
+  stroke: none;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+svg.draw-overlay .bracket-marker-link {
+  pointer-events: none;
+  fill: none;
+  stroke-width: 1.25px;
+  stroke-dasharray: 2 2;
+  opacity: 0.9;
+}
+svg.draw-overlay .bracket-marker-dot {
+  pointer-events: none;
 }
 
 /* ---------- 4-zone desktop Grid: left+center (rail+chart over bottom dock) | full-height right ticket */
@@ -435,7 +648,7 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
     border-radius: 0;
     background: var(--panel);
     color: var(--muted);
-    font-size: 11px;
+    font-size: 12px;
   }
   .side-toggle:hover:not(:disabled) {
     background: var(--panel-2);
@@ -498,11 +711,13 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
     padding: 8px 12px;
   }
   .side .card h3 {
-    margin-bottom: 6px;
+    margin-bottom: 7px;
+    font-size: 12px;
+    letter-spacing: 0.05em;
   }
   .side .risk-preview-wrap {
     margin-top: 6px;
-    font-size: 11px;
+    font-size: 12px;
   }
   .side .risk-preview-wrap > summary::before {
     content: '▸ ';
@@ -513,7 +728,7 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
   }
   .side .risk-preview-wrap .risk-sides h4 {
     margin: 4px 0 2px;
-    font-size: 11px;
+    font-size: 12px;
   }
   .side .risk-preview-wrap p {
     margin: 2px 0;
@@ -567,9 +782,9 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
   margin-top: 4px;
 }
 .risk-pct-presets button {
-  height: 22px;
-  min-height: 22px;
-  font-size: 11px;
+  height: 26px;
+  min-height: 26px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   border: 1px solid var(--border);
   background: var(--bg);
@@ -586,7 +801,7 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
   grid-template-columns: repeat(3, 1fr);
   gap: 6px;
   margin-top: 8px;
-  padding: 6px 8px;
+  padding: 7px 8px;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: var(--r);
@@ -594,16 +809,16 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
 .ticket-live-est .est-item {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
 }
 .ticket-live-est .est-k {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--muted);
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
 .ticket-live-est .est-v {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -634,7 +849,11 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
   border-radius: 0;
   background: transparent;
   color: var(--muted);
+  font-size: 12.5px;
   font-weight: 500;
+}
+.bottom .tabbar button[data-count]:not([data-count=''])::after {
+  font-size: 11px;
 }
 .bottom .tabbar button[aria-selected='true'] {
   background: transparent;
@@ -651,13 +870,13 @@ body.in-practice header.app nav.tabs button[aria-current='page'] {
   background: var(--panel);
 }
 .bottom .tabpanel table.data th {
-  padding: 6px;
-  font-size: 11px;
+  padding: 7px 8px;
+  font-size: 12px;
   text-transform: uppercase;
   letter-spacing: 0.04em;
   border-bottom: 1px solid var(--border);
 }
 .bottom .tabpanel table.data td {
-  padding: 5px 6px;
-  font-size: 12px;
+  padding: 6px 8px;
+  font-size: 12.5px;
 }
