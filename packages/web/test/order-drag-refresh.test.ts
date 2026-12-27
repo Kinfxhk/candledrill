@@ -786,30 +786,288 @@ describe('PriceChart order drag across price-line refreshes', () => {
     const sl2 = overlay.querySelector('g.bracket-marker[data-order-id="71"]')!;
     sl2.dispatch('pointerdown', { clientX: 700, clientY: priceToY(3993), pointerId: 8 });
 
-    // First request rejects while the second drag is active.
+    // First request rejects while the second drag is active and unmoved:
+    // line, label, and drag anchor must immediately snap back to 3995 (not stay at rejected 3993).
     rejectFirst(new Error('rejected'));
     await Promise.resolve();
     await Promise.resolve();
+    expect(line.price).toBe(3995);
+    expect(sl2.querySelector('text')!.textContent).toBe('SL -20t');
 
-    // Releasing the second drag without moving must restore 3995 (not the rejected 3993).
+    // Releasing the second drag without moving must keep 3995 and not re-submit.
     fakeWin.dispatch('pointerup', { clientX: 700, clientY: priceToY(3993), pointerId: 8 });
     await Promise.resolve();
     expect(line.price).toBe(3995);
     expect(handler).toHaveBeenCalledTimes(1);
 
-    // Same guarantee when the second drag is cancelled after moving.
-    const sl3 = overlay.querySelector('g.bracket-marker[data-order-id="71"]')!;
-    sl3.dispatch('pointerdown', { clientX: 700, clientY: priceToY(3995), pointerId: 9 });
+    // If the user moves the regrabbed order after the first drag rejects, it moves relative to
+    // the true server price (3995 -> 3994 for +4px), never relative to the rejected price (3993).
+    const slMove = overlay.querySelector('g.bracket-marker[data-order-id="71"]')!;
+    slMove.dispatch('pointerdown', { clientX: 700, clientY: priceToY(3995), pointerId: 9 });
     fakeWin.dispatch('pointermove', { clientX: 700, clientY: priceToY(3995) + 8, pointerId: 9 });
     fakeWin.dispatch('pointerup', { clientX: 700, clientY: priceToY(3995) + 8, pointerId: 9 });
+    const slRegrabMove = overlay.querySelector('g.bracket-marker[data-order-id="71"]')!;
+    const regrabY = priceToY(3993);
+    slRegrabMove.dispatch('pointerdown', { clientX: 700, clientY: regrabY, pointerId: 10 });
+    rejectFirst(new Error('rejected before move'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(line.price).toBe(3995);
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: regrabY + 4, pointerId: 10 });
+    expect(line.price).toBe(3994);
+    fakeWin.dispatch('pointercancel', { clientX: 700, clientY: regrabY + 4, pointerId: 10 });
+    expect(line.price).toBe(3995);
+
+    // Same guarantee when the second drag had already moved before rejection and is then cancelled.
+    const sl3 = overlay.querySelector('g.bracket-marker[data-order-id="71"]')!;
+    sl3.dispatch('pointerdown', { clientX: 700, clientY: priceToY(3995), pointerId: 11 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: priceToY(3995) + 8, pointerId: 11 });
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: priceToY(3995) + 8, pointerId: 11 });
     const sl4 = overlay.querySelector('g.bracket-marker[data-order-id="71"]')!;
-    sl4.dispatch('pointerdown', { clientX: 700, clientY: priceToY(3993), pointerId: 10 });
-    fakeWin.dispatch('pointermove', { clientX: 700, clientY: priceToY(3993) + 4, pointerId: 10 });
+    sl4.dispatch('pointerdown', { clientX: 700, clientY: priceToY(3993), pointerId: 12 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: priceToY(3993) + 4, pointerId: 12 });
     rejectFirst(new Error('rejected again'));
     await Promise.resolve();
     await Promise.resolve();
-    fakeWin.dispatch('pointercancel', { clientX: 700, clientY: priceToY(3993) + 4, pointerId: 10 });
+    fakeWin.dispatch('pointercancel', { clientX: 700, clientY: priceToY(3993) + 4, pointerId: 12 });
     expect(line.price).toBe(3995);
+    chart.destroy();
+  });
+
+  it('preserves sub-tick drag movement across steady refreshes and re-anchors sub-pixel scale shifts', async () => {
+    const chart = await makeChart();
+    const submitted: Array<{ orderId: number; price: number }> = [];
+    chart.onOrderLineDrag(async (orderId, price) => {
+      submitted.push({ orderId, price });
+    });
+
+    // Zoomed-in scale: 1 tick (0.25) = 10px (0.025/px).
+    scaleState.offsetY = 200;
+    scaleState.pricePerPx = 0.025;
+    chart.setPriceLines([
+      {
+        orderId: 62,
+        role: 'stop-loss',
+        price: 4000,
+        reference: 4005,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+
+    const overlay = container.querySelector('svg.draw-overlay')!;
+    const sl = overlay.querySelector('g.bracket-marker[data-order-id="62"]')!;
+    const startY = priceToY(4000);
+
+    sl.dispatch('pointerdown', { clientX: 700, clientY: startY, pointerId: 13 });
+    // Move 3px (< 5px half-tick) -> still rounds to 4000.
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: startY + 3, pointerId: 13 });
+    expect(priceLineState.all[0]!.price).toBe(4000);
+
+    // Steady refresh (same scale) must NOT wipe out the 3px sub-tick delta.
+    chart.setPriceLines([
+      {
+        orderId: 62,
+        role: 'stop-loss',
+        price: 4000,
+        reference: 4006,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+    // Move another 3px (total 6px > 5px half-tick) -> steps cleanly to 3999.75.
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: startY + 6, pointerId: 13 });
+    const liveLine = [...priceLineState.live][0]!;
+    expect(liveLine.price).toBe(3999.75);
+
+    // Switch to a zoomed-out scale (0.75/px = 3 ticks per pixel) and apply a sub-pixel 0.4px shift.
+    scaleState.offsetY = 200;
+    scaleState.pricePerPx = 0.75;
+    chart.setPriceLines([
+      {
+        orderId: 62,
+        role: 'stop-loss',
+        price: 4000,
+        reference: 4006,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+    const zoomedOutLine = [...priceLineState.live][0]!;
+    expect(zoomedOutLine.price).toBe(3999.75);
+
+    // Sub-pixel 0.4px shift changes priceAt(oldY) by 0.30 (> 1 tick); re-anchoring prevents jump.
+    scaleState.offsetY = 200.4;
+    chart.setPriceLines([
+      {
+        orderId: 62,
+        role: 'stop-loss',
+        price: 4000,
+        reference: 4006,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+    const shiftedLine = [...priceLineState.live][0]!;
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: startY + 6, pointerId: 13 });
+    expect(shiftedLine.price).toBe(3999.75);
+
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: startY + 6, pointerId: 13 });
+    await Promise.resolve();
+    expect(submitted).toEqual([{ orderId: 62, price: 3999.75 }]);
+    chart.destroy();
+  });
+
+  it('rolls back a rejected order even while another order is dragged or resolves concurrently', async () => {
+    const chart = await makeChart();
+    const pending = new Map<number, { resolve: () => void; reject: (err: Error) => void }>();
+    chart.onOrderLineDrag(
+      (orderId) =>
+        new Promise<void>((resolve, reject) => {
+          pending.set(orderId, { resolve, reject });
+        }),
+    );
+
+    chart.setPriceLines([
+      {
+        orderId: 81,
+        role: 'stop-loss',
+        price: 3995,
+        reference: 4000,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+      {
+        orderId: 82,
+        role: 'take-profit',
+        price: 4005,
+        reference: 4000,
+        color: '#089981',
+        title: 'TP -1',
+        dashed: true,
+      },
+    ]);
+
+    const overlay = container.querySelector('svg.draw-overlay')!;
+    const slLine = priceLineState.all[0]!;
+    const tpLine = priceLineState.all[1]!;
+
+    // Drag SL 3995 -> 3993 (pending), then start dragging TP 4005 -> 4007 while SL is pending.
+    const sl = overlay.querySelector('g.bracket-marker[data-order-id="81"]')!;
+    const tp = overlay.querySelector('g.bracket-marker[data-order-id="82"]')!;
+    sl.dispatch('pointerdown', { clientX: 700, clientY: priceToY(3995), pointerId: 14 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: priceToY(3995) + 8, pointerId: 14 });
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: priceToY(3995) + 8, pointerId: 14 });
+    expect(slLine.price).toBe(3993);
+
+    tp.dispatch('pointerdown', { clientX: 700, clientY: priceToY(4005), pointerId: 15 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: priceToY(4005) - 8, pointerId: 15 });
+    expect(tpLine.price).toBe(4007);
+
+    // SL rejects while TP drag is active -> SL rolls back to 3995 without disturbing TP drag.
+    pending.get(81)!.reject(new Error('sl rejected'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(slLine.price).toBe(3995);
+    expect(tpLine.price).toBe(4007);
+
+    // Release TP (pending), then drag SL again (pending) -> TP resolves first (without setPriceLines),
+    // then SL rejects -> SL must still roll back to 3995 (TP's resolve must not bump priceLinesSeq).
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: priceToY(4005) - 8, pointerId: 15 });
+    const slAgain = overlay.querySelector('g.bracket-marker[data-order-id="81"]')!;
+    slAgain.dispatch('pointerdown', { clientX: 700, clientY: priceToY(3995), pointerId: 16 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: priceToY(3995) + 8, pointerId: 16 });
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: priceToY(3995) + 8, pointerId: 16 });
+    expect(slLine.price).toBe(3993);
+
+    pending.get(82)!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    pending.get(81)!.reject(new Error('sl rejected second time'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(tpLine.price).toBe(4007);
+    expect(slLine.price).toBe(3995);
+    chart.destroy();
+  });
+
+  it('handles overlapping submissions on the same order without leaving a rejected price behind', async () => {
+    const chart = await makeChart();
+    const calls: Array<{ price: number; resolve: () => void; reject: (err: Error) => void }> = [];
+    chart.onOrderLineDrag(
+      (_orderId, price) =>
+        new Promise<void>((resolve, reject) => {
+          calls.push({ price, resolve, reject });
+        }),
+    );
+
+    chart.setPriceLines([
+      {
+        orderId: 91,
+        role: 'stop-loss',
+        price: 3995,
+        reference: 4000,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+
+    const overlay = container.querySelector('svg.draw-overlay')!;
+    const line = priceLineState.all[0]!;
+
+    // Submit drag #1 (3995 -> 3993), then drag #2 (3993 -> 3991) before #1 settles.
+    overlay
+      .querySelector('g.bracket-marker[data-order-id="91"]')!
+      .dispatch('pointerdown', { clientX: 700, clientY: priceToY(3995), pointerId: 17 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: priceToY(3995) + 8, pointerId: 17 });
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: priceToY(3995) + 8, pointerId: 17 });
+
+    overlay
+      .querySelector('g.bracket-marker[data-order-id="91"]')!
+      .dispatch('pointerdown', { clientX: 700, clientY: priceToY(3993), pointerId: 18 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: priceToY(3993) + 8, pointerId: 18 });
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: priceToY(3993) + 8, pointerId: 18 });
+    expect(line.price).toBe(3991);
+
+    // Drag #1 succeeds (server is now 3993), then drag #2 rejects -> must roll back to 3993.
+    calls[0]!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(line.price).toBe(3991);
+    calls[1]!.reject(new Error('second rejected'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(line.price).toBe(3993);
+
+    // Now submit drag #3 (3993 -> 3991) and drag #4 (3991 -> 3989); #3 rejects first, then #4 rejects.
+    overlay
+      .querySelector('g.bracket-marker[data-order-id="91"]')!
+      .dispatch('pointerdown', { clientX: 700, clientY: priceToY(3993), pointerId: 19 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: priceToY(3993) + 8, pointerId: 19 });
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: priceToY(3993) + 8, pointerId: 19 });
+
+    overlay
+      .querySelector('g.bracket-marker[data-order-id="91"]')!
+      .dispatch('pointerdown', { clientX: 700, clientY: priceToY(3991), pointerId: 20 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: priceToY(3991) + 8, pointerId: 20 });
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: priceToY(3991) + 8, pointerId: 20 });
+    expect(line.price).toBe(3989);
+
+    calls[2]!.reject(new Error('third rejected'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(line.price).toBe(3989);
+    calls[3]!.reject(new Error('fourth rejected'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(line.price).toBe(3993);
     chart.destroy();
   });
 });

@@ -512,6 +512,9 @@ export class PriceChart {
   private orderLineSpecs: PriceLineSpec[] = [];
   private orderLineById = new Map<number, IPriceLine>();
   private orderServerPrice = new Map<number, number>();
+  private orderPendingSubmits = new Map<number, Set<number>>();
+  private orderAcceptedSubmit = new Map<number, number>();
+  private orderSubmitSeq = 0;
   private priceLinesSeq = 0;
   private orderDragHandler: ((orderId: number, price: number) => Promise<void>) | undefined;
   private orderDrag: {
@@ -519,6 +522,7 @@ export class PriceChart {
     startPrice: number;
     serverPrice: number;
     currentPrice: number;
+    moved: boolean;
     startPointerY: number;
     lastPointerY: number;
     startLineY: number | null;
@@ -662,6 +666,7 @@ export class PriceChart {
     // 0.25 and makes lightweight-charts print 4145.75 as 4145.5.
     const precision = tickDecimals(tickSize);
     this.candles.applyOptions({ priceFormat: { type: 'price', precision, minMove: tickSize } });
+    this.syncOrderDragScale();
   }
 
   setTimeShift(seconds: number): void {
@@ -678,6 +683,7 @@ export class PriceChart {
     this.indicatorConfig = config;
     this.indicatorAgg = agg;
     this.renderIndicators();
+    this.syncOrderDragScale();
   }
 
   /** Show a large anchor and rubber-band line while waiting for the second click. */
@@ -772,6 +778,7 @@ export class PriceChart {
         : ts.timeToIndex(shown, true);
     if (idx === null || Math.abs(Number(idx) - r.to) < 1) return;
     ts.setVisibleLogicalRange({ from: Number(idx) - width, to: Number(idx) });
+    this.syncOrderDragScale();
   }
 
   private ts(time: number): UTCTimestamp {
@@ -800,10 +807,7 @@ export class PriceChart {
     this.renderLegend(null);
     this.indicatorBars = [...bars];
     this.renderIndicators();
-    if (this.orderDrag) {
-      this.reanchorOrderDrag();
-      this.syncOrderOverlayInPlace();
-    }
+    this.syncOrderDragScale();
   }
 
   /** Append or update the last bar (bar.time must be >= the last bar time). */
@@ -819,17 +823,15 @@ export class PriceChart {
     this.lastBarTime = b.time;
     this.lastOhlc = b;
     this.renderLegend(null);
-    if (this.orderDrag) {
-      this.reanchorOrderDrag();
-      this.syncOrderOverlayInPlace();
+    if (!this.indicatorBars.length || b.time >= this.indicatorBars.at(-1)!.time) {
+      if (this.indicatorBars.length && b.time === this.indicatorBars.at(-1)!.time) {
+        this.indicatorBars[this.indicatorBars.length - 1] = b;
+      } else {
+        this.indicatorBars.push(b);
+      }
+      this.renderIndicators();
     }
-    if (this.indicatorBars.length && b.time < this.indicatorBars.at(-1)!.time) return;
-    if (this.indicatorBars.length && b.time === this.indicatorBars.at(-1)!.time) {
-      this.indicatorBars[this.indicatorBars.length - 1] = b;
-    } else {
-      this.indicatorBars.push(b);
-    }
-    this.renderIndicators();
+    this.syncOrderDragScale();
   }
 
   get lastTime(): number | undefined {
@@ -853,6 +855,8 @@ export class PriceChart {
     const drag = this.orderDrag;
     const nextSpecs = lines.map((l) => ({ ...l }));
     this.orderServerPrice.clear();
+    this.orderPendingSubmits.clear();
+    this.orderAcceptedSubmit.clear();
     for (const l of nextSpecs) {
       if (l.orderId !== undefined) this.orderServerPrice.set(l.orderId, l.price);
     }
@@ -1037,7 +1041,10 @@ export class PriceChart {
   }
 
   private renderOverlay(): void {
-    if (this.orderDrag) return;
+    if (this.orderDrag) {
+      this.syncOrderDragScale();
+      return;
+    }
     const w = this.overlay.clientWidth;
     const plotW = Math.max(0, w - this.chart.priceScale('right').width());
     const pts = this.drawings.map((d) => {
@@ -1598,33 +1605,64 @@ export class PriceChart {
   }
 
   private priceScaleSpan(price: number): number | null {
+    const tickStep = this.tick > 0 ? this.tick : 1;
     const y0 = this.yOf(price);
-    const y1 = this.yOf(price + this.tick);
+    const y1 = this.yOf(price + tickStep);
     return y0 !== null && y1 !== null ? y1 - y0 : null;
   }
 
   /**
    * Re-anchor an active order drag onto the current price scale whenever a bar update,
-   * refresh, or zoom changes where `currentPrice` sits in pixels, preventing a price jump
-   * on the next pointer move without losing sub-tick precision during steady drags.
+   * refresh, resize, or zoom changes where `currentPrice` sits in pixels, preventing a price
+   * jump on the next pointer move without losing sub-tick precision during steady drags.
    */
-  private reanchorOrderDrag(): void {
+  private reanchorOrderDrag(): boolean {
     const drag = this.orderDrag;
-    if (!drag) return;
+    if (!drag) return false;
     const nextLineY = this.yOf(drag.currentPrice);
     const nextSpan = this.priceScaleSpan(drag.currentPrice);
-    if (nextLineY === null) return;
-    const movedLine = drag.lastLineY === null || Math.abs(nextLineY - drag.lastLineY) > 0.5;
-    const zoomedScale =
-      drag.lastScaleSpan !== null &&
-      nextSpan !== null &&
-      Math.abs(nextSpan - drag.lastScaleSpan) > 1e-3;
-    if (movedLine || zoomedScale) {
-      drag.startLineY = nextLineY;
+    if (nextLineY === null) {
+      if (drag.startLineY === null && drag.lastLineY === null && drag.lastScaleSpan === null) {
+        return false;
+      }
+      drag.startLineY = null;
       drag.startPointerY = drag.lastPointerY;
-      drag.lastLineY = nextLineY;
-      drag.lastScaleSpan = nextSpan;
+      drag.lastLineY = null;
+      drag.lastScaleSpan = null;
+      return true;
     }
+    const movedLine = drag.lastLineY === null || Math.abs(nextLineY - drag.lastLineY) > 1e-6;
+    const zoomedScale =
+      (drag.lastScaleSpan === null) !== (nextSpan === null) ||
+      (drag.lastScaleSpan !== null &&
+        nextSpan !== null &&
+        Math.abs(nextSpan - drag.lastScaleSpan) > 1e-6);
+    if (!movedLine && !zoomedScale) return false;
+    drag.startLineY = nextLineY;
+    drag.startPointerY = drag.lastPointerY;
+    drag.lastLineY = nextLineY;
+    drag.lastScaleSpan = nextSpan;
+    return true;
+  }
+
+  private syncOrderDragScale(): void {
+    if (this.reanchorOrderDrag()) this.syncOrderOverlayInPlace();
+  }
+
+  private hasNewerPendingSubmit(orderId: number, submitSeq: number): boolean {
+    const pending = this.orderPendingSubmits.get(orderId);
+    if (!pending) return false;
+    for (const seq of pending) {
+      if (seq > submitSeq) return true;
+    }
+    return false;
+  }
+
+  private finishOrderSubmit(orderId: number, submitSeq: number): void {
+    const pending = this.orderPendingSubmits.get(orderId);
+    if (!pending) return;
+    pending.delete(submitSeq);
+    if (pending.size === 0) this.orderPendingSubmits.delete(orderId);
   }
 
   private syncOrderOverlayInPlace(): void {
@@ -1736,8 +1774,9 @@ export class PriceChart {
     if (this.orderDrag) {
       const prev = this.orderDrag;
       prev.abort();
-      prev.priceLine.applyOptions({ price: prev.serverPrice });
-      prev.spec.price = prev.serverPrice;
+      const revertPrice = this.orderServerPrice.get(prev.orderId) ?? prev.serverPrice;
+      prev.priceLine.applyOptions({ price: revertPrice });
+      prev.spec.price = revertPrice;
       this.syncOrderOverlayInPlace();
     }
     const priceLine = this.orderLineById.get(orderId);
@@ -1755,7 +1794,6 @@ export class PriceChart {
       `rect[data-order-id="${orderId}"]`,
     ) as SVGRectElement | null;
     this.overlay.classList.add('dragging');
-    let moved = false;
     let settled = false;
     const capTarget = ev.currentTarget instanceof Element ? ev.currentTarget : handle;
     const detach = () => {
@@ -1782,6 +1820,7 @@ export class PriceChart {
       startPrice,
       serverPrice,
       currentPrice: startPrice,
+      moved: false,
       startPointerY,
       lastPointerY: startPointerY,
       startLineY,
@@ -1800,10 +1839,10 @@ export class PriceChart {
       const rect = this.overlay.getBoundingClientRect();
       const pointerY = e.clientY - rect.top;
       const targetY = orderDragLineY(pointerY, drag.startPointerY, drag.startLineY);
-      drag.lastPointerY = pointerY;
       const p = this.priceAt(targetY);
       if (p === null) return;
-      if (p !== drag.startPrice) moved = true;
+      drag.lastPointerY = pointerY;
+      if (p !== drag.startPrice) drag.moved = true;
       drag.currentPrice = p;
       drag.lastLineY = this.yOf(p);
       drag.lastScaleSpan = this.priceScaleSpan(p);
@@ -1827,8 +1866,9 @@ export class PriceChart {
       const drag = this.orderDrag;
       if (drag && drag.abort === abort) {
         this.orderDrag = null;
-        drag.priceLine.applyOptions({ price: drag.serverPrice });
-        drag.spec.price = drag.serverPrice;
+        const revertPrice = this.orderServerPrice.get(drag.orderId) ?? drag.serverPrice;
+        drag.priceLine.applyOptions({ price: revertPrice });
+        drag.spec.price = revertPrice;
       }
       this.overlaySig = '';
       this.renderOverlay();
@@ -1841,37 +1881,79 @@ export class PriceChart {
       const drag = this.orderDrag;
       if (!drag || drag.abort !== abort) return;
       this.orderDrag = null;
-      if (!moved || drag.currentPrice === drag.serverPrice) {
-        drag.priceLine.applyOptions({ price: drag.serverPrice });
-        drag.spec.price = drag.serverPrice;
+      const authoritativeServerPrice = this.orderServerPrice.get(drag.orderId) ?? drag.serverPrice;
+      if (!drag.moved || drag.currentPrice === authoritativeServerPrice) {
+        drag.priceLine.applyOptions({ price: authoritativeServerPrice });
+        drag.spec.price = authoritativeServerPrice;
         this.overlaySig = '';
         this.renderOverlay();
         return;
       }
       const seqAtSubmit = this.priceLinesSeq;
+      const submitSeq = ++this.orderSubmitSeq;
+      let pendingSet = this.orderPendingSubmits.get(drag.orderId);
+      if (!pendingSet) {
+        pendingSet = new Set<number>();
+        this.orderPendingSubmits.set(drag.orderId, pendingSet);
+      }
+      pendingSet.add(submitSeq);
       const currentDrag = () => this.orderDrag;
       try {
         await handler(drag.orderId, drag.currentPrice);
-        if (this.priceLinesSeq === seqAtSubmit) {
-          this.priceLinesSeq += 1;
+        this.finishOrderSubmit(drag.orderId, submitSeq);
+        if (
+          this.priceLinesSeq === seqAtSubmit &&
+          submitSeq > (this.orderAcceptedSubmit.get(drag.orderId) ?? 0)
+        ) {
+          this.orderAcceptedSubmit.set(drag.orderId, submitSeq);
           this.orderServerPrice.set(drag.orderId, drag.currentPrice);
           const active = currentDrag();
-          if (active && active.orderId === drag.orderId) active.serverPrice = drag.currentPrice;
+          if (active && active.orderId === drag.orderId) {
+            active.serverPrice = drag.currentPrice;
+          } else if (!this.hasNewerPendingSubmit(drag.orderId, submitSeq)) {
+            drag.priceLine.applyOptions({ price: drag.currentPrice });
+            drag.spec.price = drag.currentPrice;
+          }
         }
       } catch {
-        // The caller shows the error. Snap back when no newer setPriceLines replaced the lines;
-        // if the user already regrabbed this order, its `serverPrice` still holds the last
-        // authoritative server price so cancelling or releasing without moving snaps back cleanly.
-        if (this.priceLinesSeq === seqAtSubmit && currentDrag()?.orderId !== drag.orderId) {
-          drag.priceLine.applyOptions({ price: drag.serverPrice });
-          drag.spec.price = drag.serverPrice;
+        this.finishOrderSubmit(drag.orderId, submitSeq);
+        // The caller shows the error. Roll back only if no newer setPriceLines replaced the lines
+        // and no newer submission for this order is pending or already accepted.
+        if (
+          this.priceLinesSeq === seqAtSubmit &&
+          !this.hasNewerPendingSubmit(drag.orderId, submitSeq) &&
+          (this.orderAcceptedSubmit.get(drag.orderId) ?? 0) < submitSeq
+        ) {
+          const rollbackPrice = this.orderServerPrice.get(drag.orderId) ?? drag.serverPrice;
+          const active = currentDrag();
+          if (active && active.orderId === drag.orderId) {
+            active.serverPrice = rollbackPrice;
+            if (!active.moved) {
+              // The user regrabbed this order at the rejected optimistic price without moving it:
+              // restore line, spec, and drag anchor immediately to the true server price.
+              active.startPrice = rollbackPrice;
+              active.currentPrice = rollbackPrice;
+              active.spec.price = rollbackPrice;
+              active.priceLine.applyOptions({ price: rollbackPrice });
+              const nextLineY = this.yOf(rollbackPrice);
+              active.startLineY = nextLineY;
+              active.startPointerY = active.lastPointerY;
+              active.lastLineY = nextLineY;
+              active.lastScaleSpan = this.priceScaleSpan(rollbackPrice);
+            }
+          } else {
+            drag.priceLine.applyOptions({ price: rollbackPrice });
+            drag.spec.price = rollbackPrice;
+          }
         }
       }
-      if (currentDrag()) {
-        this.syncOrderOverlayInPlace();
-      } else {
-        this.overlaySig = '';
-        this.renderOverlay();
+      if (this.priceLinesSeq === seqAtSubmit) {
+        if (currentDrag()) {
+          this.syncOrderOverlayInPlace();
+        } else {
+          this.overlaySig = '';
+          this.renderOverlay();
+        }
       }
     };
     window.addEventListener('pointermove', move);
@@ -2159,6 +2241,7 @@ export class PriceChart {
     const scale = this.chart.priceScale('right');
     const next = !scale.options().autoScale;
     scale.setAutoScale(next);
+    this.syncOrderDragScale();
     return next;
   }
 
@@ -2167,11 +2250,13 @@ export class PriceChart {
       autoScale: true,
       scaleMargins: { top: 0.08, bottom: 0.22 },
     });
+    this.syncOrderDragScale();
   }
 
   resetTimeScale(): void {
     this.chart.timeScale().applyOptions({ rightOffset: 8, barSpacing: 6 });
     this.scrollToEnd();
+    this.syncOrderDragScale();
   }
 
   private coarsePointer(): boolean {
@@ -2857,24 +2942,31 @@ export class PriceChart {
     );
     if (!range) return false;
     this.chart.timeScale().setVisibleLogicalRange(range);
+    this.syncOrderDragScale();
     return true;
   }
 
   scrollToEnd(): void {
     this.chart.timeScale().scrollToRealTime();
+    this.syncOrderDragScale();
   }
 
   fit(): void {
     this.chart.timeScale().fitContent();
+    this.syncOrderDragScale();
   }
 
   showRecent(bars: number): void {
     const n = this.candles.data().length;
     if (n === 0) return;
     this.chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - bars), to: n + 5 });
+    this.syncOrderDragScale();
   }
 
   destroy(): void {
+    this.priceLinesSeq += 1;
+    this.orderPendingSubmits.clear();
+    this.orderAcceptedSubmit.clear();
     this.orderDrag?.abort();
     this.clearBarContextHold();
     cancelAnimationFrame(this.raf);
