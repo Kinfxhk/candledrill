@@ -511,6 +511,7 @@ export class PriceChart {
   private labeler: ((d: Extract<Drawing, { kind: 'position' }>) => string) | undefined;
   private orderLineSpecs: PriceLineSpec[] = [];
   private orderLineById = new Map<number, IPriceLine>();
+  private orderServerPrice = new Map<number, number>();
   private priceLinesSeq = 0;
   private orderDragHandler: ((orderId: number, price: number) => Promise<void>) | undefined;
   private orderDrag: {
@@ -519,7 +520,10 @@ export class PriceChart {
     serverPrice: number;
     currentPrice: number;
     startPointerY: number;
+    lastPointerY: number;
     startLineY: number | null;
+    lastLineY: number | null;
+    lastScaleSpan: number | null;
     spec: PriceLineSpec;
     priceLine: IPriceLine;
     handle: SVGRectElement | null;
@@ -796,6 +800,10 @@ export class PriceChart {
     this.renderLegend(null);
     this.indicatorBars = [...bars];
     this.renderIndicators();
+    if (this.orderDrag) {
+      this.reanchorOrderDrag();
+      this.syncOrderOverlayInPlace();
+    }
   }
 
   /** Append or update the last bar (bar.time must be >= the last bar time). */
@@ -811,6 +819,10 @@ export class PriceChart {
     this.lastBarTime = b.time;
     this.lastOhlc = b;
     this.renderLegend(null);
+    if (this.orderDrag) {
+      this.reanchorOrderDrag();
+      this.syncOrderOverlayInPlace();
+    }
     if (this.indicatorBars.length && b.time < this.indicatorBars.at(-1)!.time) return;
     if (this.indicatorBars.length && b.time === this.indicatorBars.at(-1)!.time) {
       this.indicatorBars[this.indicatorBars.length - 1] = b;
@@ -840,6 +852,10 @@ export class PriceChart {
     this.priceLinesSeq += 1;
     const drag = this.orderDrag;
     const nextSpecs = lines.map((l) => ({ ...l }));
+    this.orderServerPrice.clear();
+    for (const l of nextSpecs) {
+      if (l.orderId !== undefined) this.orderServerPrice.set(l.orderId, l.price);
+    }
     const activeSpec = drag ? nextSpecs.find((l) => l.orderId === drag.orderId) : undefined;
     if (drag && !activeSpec) {
       // The dragged order was filled, cancelled, or removed by a rewind/refresh: terminate the
@@ -876,6 +892,7 @@ export class PriceChart {
     if (this.orderDrag && activeSpec) {
       const refreshedLine = this.orderLineById.get(this.orderDrag.orderId);
       if (refreshedLine) this.orderDrag.priceLine = refreshedLine;
+      this.reanchorOrderDrag();
       // Keep the captured DOM node alive and update labels/positions in place.
       this.syncOrderOverlayInPlace();
     } else {
@@ -1580,6 +1597,36 @@ export class PriceChart {
     }
   }
 
+  private priceScaleSpan(price: number): number | null {
+    const y0 = this.yOf(price);
+    const y1 = this.yOf(price + this.tick);
+    return y0 !== null && y1 !== null ? y1 - y0 : null;
+  }
+
+  /**
+   * Re-anchor an active order drag onto the current price scale whenever a bar update,
+   * refresh, or zoom changes where `currentPrice` sits in pixels, preventing a price jump
+   * on the next pointer move without losing sub-tick precision during steady drags.
+   */
+  private reanchorOrderDrag(): void {
+    const drag = this.orderDrag;
+    if (!drag) return;
+    const nextLineY = this.yOf(drag.currentPrice);
+    const nextSpan = this.priceScaleSpan(drag.currentPrice);
+    if (nextLineY === null) return;
+    const movedLine = drag.lastLineY === null || Math.abs(nextLineY - drag.lastLineY) > 0.5;
+    const zoomedScale =
+      drag.lastScaleSpan !== null &&
+      nextSpan !== null &&
+      Math.abs(nextSpan - drag.lastScaleSpan) > 1e-3;
+    if (movedLine || zoomedScale) {
+      drag.startLineY = nextLineY;
+      drag.startPointerY = drag.lastPointerY;
+      drag.lastLineY = nextLineY;
+      drag.lastScaleSpan = nextSpan;
+    }
+  }
+
   private syncOrderOverlayInPlace(): void {
     for (const node of Array.from(
       this.overlay.querySelectorAll(
@@ -1699,9 +1746,11 @@ export class PriceChart {
     const spec = this.orderLineSpecs.find((l) => l.orderId === orderId);
     if (!spec) return;
     const startPrice = spec.price;
+    const serverPrice = this.orderServerPrice.get(orderId) ?? startPrice;
     const startRect = this.overlay.getBoundingClientRect();
     const startPointerY = ev.clientY - startRect.top;
     const startLineY = this.yOf(startPrice);
+    const startScaleSpan = this.priceScaleSpan(startPrice);
     const handle = this.overlay.querySelector(
       `rect[data-order-id="${orderId}"]`,
     ) as SVGRectElement | null;
@@ -1731,10 +1780,13 @@ export class PriceChart {
     this.orderDrag = {
       orderId,
       startPrice,
-      serverPrice: startPrice,
+      serverPrice,
       currentPrice: startPrice,
       startPointerY,
+      lastPointerY: startPointerY,
       startLineY,
+      lastLineY: startLineY,
+      lastScaleSpan: startScaleSpan,
       spec,
       priceLine,
       handle,
@@ -1743,12 +1795,18 @@ export class PriceChart {
     const move = (e: PointerEvent) => {
       const drag = this.orderDrag;
       if (!drag || drag.abort !== abort) return;
+      // Re-anchor if the price scale shifted or zoomed since the last move (e.g. live bar auto-scale).
+      this.reanchorOrderDrag();
       const rect = this.overlay.getBoundingClientRect();
-      const targetY = orderDragLineY(e.clientY - rect.top, drag.startPointerY, drag.startLineY);
+      const pointerY = e.clientY - rect.top;
+      const targetY = orderDragLineY(pointerY, drag.startPointerY, drag.startLineY);
+      drag.lastPointerY = pointerY;
       const p = this.priceAt(targetY);
       if (p === null) return;
       if (p !== drag.startPrice) moved = true;
       drag.currentPrice = p;
+      drag.lastLineY = this.yOf(p);
+      drag.lastScaleSpan = this.priceScaleSpan(p);
       drag.spec.price = p;
       drag.priceLine.applyOptions({ price: p });
       if (drag.spec.role === 'stop-loss' || drag.spec.role === 'take-profit') {
@@ -1794,9 +1852,16 @@ export class PriceChart {
       const currentDrag = () => this.orderDrag;
       try {
         await handler(drag.orderId, drag.currentPrice);
+        if (this.priceLinesSeq === seqAtSubmit) {
+          this.priceLinesSeq += 1;
+          this.orderServerPrice.set(drag.orderId, drag.currentPrice);
+          const active = currentDrag();
+          if (active && active.orderId === drag.orderId) active.serverPrice = drag.currentPrice;
+        }
       } catch {
-        // The caller shows the error. Snap back only if no newer setPriceLines already
-        // replaced the lines and the user has not started dragging this order again.
+        // The caller shows the error. Snap back when no newer setPriceLines replaced the lines;
+        // if the user already regrabbed this order, its `serverPrice` still holds the last
+        // authoritative server price so cancelling or releasing without moving snaps back cleanly.
         if (this.priceLinesSeq === seqAtSubmit && currentDrag()?.orderId !== drag.orderId) {
           drag.priceLine.applyOptions({ price: drag.serverPrice });
           drag.spec.price = drag.serverPrice;

@@ -15,12 +15,17 @@ const priceLineState = {
   live: new Set<FakePriceLine>(),
 };
 
-// Simple linear coordinate mapping: price = 4000 - (y - 200) * 0.25  <=>  y = 200 + (4000 - price) / 0.25
+// Configurable linear coordinate mapping so tests can simulate auto-scale shifts & zooms:
+// y = offsetY + (4000 - price) / pricePerPx  <=>  price = 4000 - (y - offsetY) * pricePerPx
+const scaleState = {
+  offsetY: 200,
+  pricePerPx: 0.25,
+};
 function priceToY(price: number): number {
-  return 200 + (4000 - price) / 0.25;
+  return scaleState.offsetY + (4000 - price) / scaleState.pricePerPx;
 }
 function yToPrice(y: number): number {
-  return 4000 - (y - 200) * 0.25;
+  return 4000 - (y - scaleState.offsetY) * scaleState.pricePerPx;
 }
 
 vi.mock('lightweight-charts', () => {
@@ -321,6 +326,8 @@ describe('PriceChart order drag across price-line refreshes', () => {
   let container: FakeElement;
 
   beforeEach(() => {
+    scaleState.offsetY = 200;
+    scaleState.pricePerPx = 0.25;
     priceLineState.nextId = 1;
     priceLineState.all = [];
     priceLineState.live.clear();
@@ -665,6 +672,144 @@ describe('PriceChart order drag across price-line refreshes', () => {
     expect(submitted).toEqual([{ orderId: 51, price: 3996 }]);
     // Full overlay reconciliation after drag renders the newly arrived order 53.
     expect(overlay.querySelector('g.bracket-marker[data-order-id="53"]')).not.toBeNull();
+    chart.destroy();
+  });
+
+  it('re-anchors drag offset when a new bar shifts or zooms the price scale mid-drag', async () => {
+    const chart = await makeChart();
+    const submitted: Array<{ orderId: number; price: number }> = [];
+    chart.onOrderLineDrag(async (orderId, price) => {
+      submitted.push({ orderId, price });
+    });
+
+    chart.setPriceLines([
+      {
+        orderId: 61,
+        role: 'stop-loss',
+        price: 3995,
+        reference: 4000,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+
+    const overlay = container.querySelector('svg.draw-overlay')!;
+    const sl = overlay.querySelector('g.bracket-marker[data-order-id="61"]')!;
+    const grabY = priceToY(3995) - 6; // off-center grab
+
+    // Drag down 4px (= -1.00 -> 3994.00) at 0.25/px (1 tick = 1px).
+    sl.dispatch('pointerdown', { clientX: 700, clientY: grabY, pointerId: 6 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: grabY + 4, pointerId: 6 });
+    expect(priceLineState.all[0]!.price).toBe(3994);
+
+    // A new bar auto-scales the price axis: shifts by +80px and zooms to 0.125/px (1 tick = 2px).
+    scaleState.offsetY = 280;
+    scaleState.pricePerPx = 0.125;
+    chart.setPriceLines([
+      {
+        orderId: 61,
+        role: 'stop-loss',
+        price: 3995,
+        reference: 4004,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+
+    const liveLine = [...priceLineState.live][0]!;
+    expect(liveLine.price).toBe(3994);
+
+    // Zero pointer movement must NOT jump the order price under the new scale.
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: grabY + 4, pointerId: 6 });
+    expect(liveLine.price).toBe(3994);
+
+    // Moving 2px down on the zoomed scale (0.125/px) moves exactly -1 tick (-0.25 -> 3993.75).
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: grabY + 6, pointerId: 6 });
+    expect(liveLine.price).toBe(3993.75);
+
+    // Another auto-scale shift via updateBar without setPriceLines must also keep zero jump.
+    scaleState.offsetY = 140;
+    chart.updateBar({
+      time: 1700000060,
+      open: 4000,
+      high: 4010,
+      low: 3998,
+      close: 4008,
+      volume: 10,
+    });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: grabY + 8, pointerId: 6 });
+    expect(liveLine.price).toBe(3993.5);
+
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: grabY + 8, pointerId: 6 });
+    await Promise.resolve();
+    expect(submitted).toEqual([{ orderId: 61, price: 3993.5 }]);
+    chart.destroy();
+  });
+
+  it('restores the true server price if a first drag rejects after the user regrabs the same order', async () => {
+    const chart = await makeChart();
+    let rejectFirst!: (err: Error) => void;
+    const handler = vi.fn(
+      () =>
+        new Promise<void>((_res, rej) => {
+          rejectFirst = rej;
+        }),
+    );
+    chart.onOrderLineDrag(handler);
+
+    chart.setPriceLines([
+      {
+        orderId: 71,
+        role: 'stop-loss',
+        price: 3995,
+        reference: 4000,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+
+    const overlay = container.querySelector('svg.draw-overlay')!;
+    const sl1 = overlay.querySelector('g.bracket-marker[data-order-id="71"]')!;
+    const line = priceLineState.all[0]!;
+    const startY = priceToY(3995);
+
+    // First drag moves 3995 -> 3993 and releases; modify request stays pending.
+    sl1.dispatch('pointerdown', { clientX: 700, clientY: startY, pointerId: 7 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: startY + 8, pointerId: 7 });
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: startY + 8, pointerId: 7 });
+    expect(line.price).toBe(3993);
+
+    // User immediately regrabs the same order before the first request rejects.
+    const sl2 = overlay.querySelector('g.bracket-marker[data-order-id="71"]')!;
+    sl2.dispatch('pointerdown', { clientX: 700, clientY: priceToY(3993), pointerId: 8 });
+
+    // First request rejects while the second drag is active.
+    rejectFirst(new Error('rejected'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Releasing the second drag without moving must restore 3995 (not the rejected 3993).
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: priceToY(3993), pointerId: 8 });
+    await Promise.resolve();
+    expect(line.price).toBe(3995);
+    expect(handler).toHaveBeenCalledTimes(1);
+
+    // Same guarantee when the second drag is cancelled after moving.
+    const sl3 = overlay.querySelector('g.bracket-marker[data-order-id="71"]')!;
+    sl3.dispatch('pointerdown', { clientX: 700, clientY: priceToY(3995), pointerId: 9 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: priceToY(3995) + 8, pointerId: 9 });
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: priceToY(3995) + 8, pointerId: 9 });
+    const sl4 = overlay.querySelector('g.bracket-marker[data-order-id="71"]')!;
+    sl4.dispatch('pointerdown', { clientX: 700, clientY: priceToY(3993), pointerId: 10 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: priceToY(3993) + 4, pointerId: 10 });
+    rejectFirst(new Error('rejected again'));
+    await Promise.resolve();
+    await Promise.resolve();
+    fakeWin.dispatch('pointercancel', { clientX: 700, clientY: priceToY(3993) + 4, pointerId: 10 });
+    expect(line.price).toBe(3995);
     chart.destroy();
   });
 });
