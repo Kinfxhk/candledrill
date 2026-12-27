@@ -45,9 +45,26 @@ export async function stepUntil(
   check: () => Promise<boolean>,
   maxSteps = 24,
 ): Promise<void> {
+  const clock = page.getByTestId('clock');
   for (let i = 0; i < maxSteps; i++) {
     if (await check()) return;
+    const before = await clock.textContent();
+    const stepRes = page
+      .waitForResponse(
+        (res) => res.request().method() === 'POST' && /\/api\/sessions\/\d+\/step$/.test(res.url()),
+        { timeout: 2000 },
+      )
+      .catch(() => null);
     await page.getByTestId('btn-step').click();
+    await stepRes;
+    // Wait for applyView() to render the step response before looping so a rapid click
+    // never fires an overlapping second step while the first one is still settling.
+    await expect
+      .poll(async () => (await check()) || (await clock.textContent()) !== before, {
+        timeout: 2000,
+      })
+      .toBe(true)
+      .catch(() => {});
   }
   // One Next paints the forming source bars before the practice-bar fill hits the DOM.
   await expect.poll(check, { timeout: 3000 }).toBe(true);

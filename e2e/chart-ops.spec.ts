@@ -129,11 +129,25 @@ test('playback, replay from a bar, and stop drag', async ({ page }) => {
   const afterMenu = await sessionState(page);
   if (afterMenu.state.cursor < beforeMenu) {
     expect(afterMenu.bars.at(-1).time).toBe(afterMenu.cursorTime);
+    // Wait for restore() to finish rendering into the DOM so inFlight is cleared before ordering.
+    await expect(page.getByTestId('clock')).toHaveText(
+      localInput(afterMenu.cursorTime, afterMenu.session.settings.utcOffsetMinutes).replace(
+        'T',
+        ' ',
+      ),
+    );
   }
 
-  await page.getByTestId('sl-ticks').fill('20');
-  await page.getByTestId('tp-ticks').fill('40');
+  // Wide initial brackets so 20%-vol synthetic demo bars cannot stop out on the entry bar;
+  // the tight 2-tick collision test adjusts SL/TP immediately after the first drag.
+  await page.getByTestId('sl-ticks').fill('120');
+  await page.getByTestId('tp-ticks').fill('160');
+  const orderPlaced = page.waitForResponse(
+    (res) => res.request().method() === 'POST' && /\/api\/sessions\/\d+\/orders$/.test(res.url()),
+  );
   await page.getByTestId('btn-buy').click();
+  await orderPlaced;
+  await expect(page.getByTestId('tab-orders')).toHaveAttribute('data-count', '1');
   await stepUntil(page, async () =>
     /Long/.test((await page.getByTestId('position').textContent()) ?? ''),
   );
@@ -141,6 +155,11 @@ test('playback, replay from a bar, and stop drag', async ({ page }) => {
   await expect(marker).toBeVisible();
   await expect(marker).toContainText(/SL/);
   await expect(page.getByTestId('bracket-target')).toContainText(/TP/);
+  // Wait for the forming practice bar paint (presentChart) to finish so auto-scale cannot
+  // shift the marker between boundingBox() and pointerdown.
+  const filledSnap = await sessionState(page);
+  const filledClose = (filledSnap.state.trading.lastClose as number).toFixed(2);
+  await expect(chart.getByTestId('ohlc-legend')).toContainText(`C ${filledClose}`);
   const stopPrice = async () => {
     const view = await sessionState(page);
     const order = view.state.trading.orders.find(
@@ -175,9 +194,11 @@ test('playback, replay from a bar, and stop drag', async ({ page }) => {
   await page.getByTestId(`modify-${slOrder.id}`).click();
   await page.getByTestId('modify-price').fill(String(lastClose - 2 * tick));
   await page.getByTestId('modify-submit').click();
+  await expect(page.getByTestId('modify-dialog')).toBeHidden();
   await page.getByTestId(`modify-${tpOrder.id}`).click();
   await page.getByTestId('modify-price').fill(String(lastClose + 2 * tick));
   await page.getByTestId('modify-submit').click();
+  await expect(page.getByTestId('modify-dialog')).toBeHidden();
 
   const tpMarker = page.getByTestId('bracket-target');
   const slMarker = page.getByTestId('bracket-stop');

@@ -511,14 +511,19 @@ export class PriceChart {
   private labeler: ((d: Extract<Drawing, { kind: 'position' }>) => string) | undefined;
   private orderLineSpecs: PriceLineSpec[] = [];
   private orderLineById = new Map<number, IPriceLine>();
+  private priceLinesSeq = 0;
   private orderDragHandler: ((orderId: number, price: number) => Promise<void>) | undefined;
   private orderDrag: {
     orderId: number;
     startPrice: number;
+    serverPrice: number;
+    currentPrice: number;
     startPointerY: number;
     startLineY: number | null;
+    spec: PriceLineSpec;
     priceLine: IPriceLine;
     handle: SVGRectElement | null;
+    abort: () => void;
   } | null = null;
   private barContextTimer: ReturnType<typeof setTimeout> | undefined;
   private barHoldStart: { x: number; y: number; target: Element | null } | null = null;
@@ -832,10 +837,26 @@ export class PriceChart {
   }
 
   setPriceLines(lines: readonly PriceLineSpec[]): void {
+    this.priceLinesSeq += 1;
+    const drag = this.orderDrag;
+    const nextSpecs = lines.map((l) => ({ ...l }));
+    const activeSpec = drag ? nextSpecs.find((l) => l.orderId === drag.orderId) : undefined;
+    if (drag && !activeSpec) {
+      // The dragged order was filled, cancelled, or removed by a rewind/refresh: terminate the
+      // drag cleanly before rebuilding so no stale line or ghost pill lingers.
+      drag.abort();
+    } else if (drag && activeSpec) {
+      // Track the latest authoritative price for cancel/reject rollback while preserving the
+      // user's in-progress dragged price on the refreshed spec and price line.
+      drag.serverPrice = activeSpec.price;
+      activeSpec.price = drag.currentPrice;
+      drag.spec = activeSpec;
+    }
+
     for (const pl of this.priceLines) this.candles.removePriceLine(pl);
-    this.orderLineSpecs = [...lines];
+    this.orderLineSpecs = nextSpecs;
     this.orderLineById.clear();
-    this.priceLines = lines.map((l) => {
+    this.priceLines = nextSpecs.map((l) => {
       // Protective SL/TP orders draw an interactive SVG pill on the plot; omit Lightweight
       // Charts' built-in title box so it never peeks out behind or collides with the pill.
       const hasBracketPill =
@@ -851,8 +872,16 @@ export class PriceChart {
       if (l.orderId !== undefined) this.orderLineById.set(l.orderId, pl);
       return pl;
     });
-    this.overlaySig = '';
-    this.renderOverlay();
+
+    if (this.orderDrag && activeSpec) {
+      const refreshedLine = this.orderLineById.get(this.orderDrag.orderId);
+      if (refreshedLine) this.orderDrag.priceLine = refreshedLine;
+      // Keep the captured DOM node alive and update labels/positions in place.
+      this.syncOrderOverlayInPlace();
+    } else {
+      this.overlaySig = '';
+      this.renderOverlay();
+    }
     if (
       !this.raf &&
       (this.drawings.length || this.orderLineSpecs.some((l) => l.orderId !== undefined))
@@ -1551,6 +1580,35 @@ export class PriceChart {
     }
   }
 
+  private syncOrderOverlayInPlace(): void {
+    for (const node of Array.from(
+      this.overlay.querySelectorAll(
+        'g.bracket-marker[data-order-id], rect.order-handle[data-order-id], path.bracket-marker-link[data-link-order-id], circle.bracket-marker-dot[data-dot-order-id]',
+      ),
+    )) {
+      const raw =
+        node.getAttribute('data-order-id') ??
+        node.getAttribute('data-link-order-id') ??
+        node.getAttribute('data-dot-order-id');
+      const id = raw === null ? NaN : Number(raw);
+      if (!this.orderLineById.has(id)) node.remove();
+    }
+    this.syncBracketMarkersInPlace();
+    for (const spec of this.orderLineSpecs) {
+      if (spec.orderId === undefined) continue;
+      if (spec.role === 'stop-loss' || spec.role === 'take-profit') continue;
+      const handle = this.overlay.querySelector<SVGRectElement>(
+        `rect.order-handle[data-order-id="${spec.orderId}"]`,
+      );
+      if (!handle) continue;
+      const y = this.yOf(spec.price);
+      if (y !== null) {
+        const height = Number(handle.getAttribute('height') ?? 10);
+        handle.setAttribute('y', String(y - height / 2));
+      }
+    }
+  }
+
   private arrowHead(x: number, y: number, angle: number, color: string): SVGPathElement {
     return svg('path', {
       d: arrowHeadPath(x, y, angle),
@@ -1628,6 +1686,13 @@ export class PriceChart {
   private startOrderDrag(ev: PointerEvent, orderId: number): void {
     ev.stopPropagation();
     ev.preventDefault();
+    if (this.orderDrag) {
+      const prev = this.orderDrag;
+      prev.abort();
+      prev.priceLine.applyOptions({ price: prev.serverPrice });
+      prev.spec.price = prev.serverPrice;
+      this.syncOrderOverlayInPlace();
+    }
     const priceLine = this.orderLineById.get(orderId);
     const handler = this.orderDragHandler;
     if (!priceLine || !handler) return;
@@ -1640,7 +1705,6 @@ export class PriceChart {
     const handle = this.overlay.querySelector(
       `rect[data-order-id="${orderId}"]`,
     ) as SVGRectElement | null;
-    this.orderDrag = { orderId, startPrice, startPointerY, startLineY, priceLine, handle };
     this.overlay.classList.add('dragging');
     let moved = false;
     let settled = false;
@@ -1651,17 +1715,43 @@ export class PriceChart {
       window.removeEventListener('pointercancel', cancel);
       capTarget?.removeEventListener('lostpointercapture', cancel);
     };
+    const abort = () => {
+      if (settled) return;
+      settled = true;
+      detach();
+      try {
+        if (capTarget?.hasPointerCapture?.(ev.pointerId))
+          capTarget.releasePointerCapture(ev.pointerId);
+      } catch {
+        /* capture release is best-effort */
+      }
+      this.overlay.classList.remove('dragging');
+      if (this.orderDrag?.abort === abort) this.orderDrag = null;
+    };
+    this.orderDrag = {
+      orderId,
+      startPrice,
+      serverPrice: startPrice,
+      currentPrice: startPrice,
+      startPointerY,
+      startLineY,
+      spec,
+      priceLine,
+      handle,
+      abort,
+    };
     const move = (e: PointerEvent) => {
       const drag = this.orderDrag;
-      if (!drag) return;
+      if (!drag || drag.abort !== abort) return;
       const rect = this.overlay.getBoundingClientRect();
       const targetY = orderDragLineY(e.clientY - rect.top, drag.startPointerY, drag.startLineY);
       const p = this.priceAt(targetY);
       if (p === null) return;
       if (p !== drag.startPrice) moved = true;
-      spec.price = p;
+      drag.currentPrice = p;
+      drag.spec.price = p;
       drag.priceLine.applyOptions({ price: p });
-      if (spec.role === 'stop-loss' || spec.role === 'take-profit') {
+      if (drag.spec.role === 'stop-loss' || drag.spec.role === 'take-profit') {
         this.syncBracketMarkersInPlace();
       } else if (drag.handle) {
         const y = this.yOf(p);
@@ -1677,10 +1767,10 @@ export class PriceChart {
       detach();
       this.overlay.classList.remove('dragging');
       const drag = this.orderDrag;
-      this.orderDrag = null;
-      if (drag) {
-        drag.priceLine.applyOptions({ price: drag.startPrice });
-        spec.price = drag.startPrice;
+      if (drag && drag.abort === abort) {
+        this.orderDrag = null;
+        drag.priceLine.applyOptions({ price: drag.serverPrice });
+        drag.spec.price = drag.serverPrice;
       }
       this.overlaySig = '';
       this.renderOverlay();
@@ -1691,25 +1781,33 @@ export class PriceChart {
       detach();
       this.overlay.classList.remove('dragging');
       const drag = this.orderDrag;
+      if (!drag || drag.abort !== abort) return;
       this.orderDrag = null;
-      if (!drag || !moved || spec.price === drag.startPrice) {
-        if (drag) {
-          drag.priceLine.applyOptions({ price: drag.startPrice });
-          spec.price = drag.startPrice;
-        }
+      if (!moved || drag.currentPrice === drag.serverPrice) {
+        drag.priceLine.applyOptions({ price: drag.serverPrice });
+        drag.spec.price = drag.serverPrice;
         this.overlaySig = '';
         this.renderOverlay();
         return;
       }
+      const seqAtSubmit = this.priceLinesSeq;
+      const currentDrag = () => this.orderDrag;
       try {
-        await handler(drag.orderId, spec.price);
+        await handler(drag.orderId, drag.currentPrice);
       } catch {
-        // The caller shows the error. Snap the line back to the last accepted price.
-        drag.priceLine.applyOptions({ price: drag.startPrice });
-        spec.price = drag.startPrice;
+        // The caller shows the error. Snap back only if no newer setPriceLines already
+        // replaced the lines and the user has not started dragging this order again.
+        if (this.priceLinesSeq === seqAtSubmit && currentDrag()?.orderId !== drag.orderId) {
+          drag.priceLine.applyOptions({ price: drag.serverPrice });
+          drag.spec.price = drag.serverPrice;
+        }
       }
-      this.overlaySig = '';
-      this.renderOverlay();
+      if (currentDrag()) {
+        this.syncOrderOverlayInPlace();
+      } else {
+        this.overlaySig = '';
+        this.renderOverlay();
+      }
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
@@ -2712,6 +2810,7 @@ export class PriceChart {
   }
 
   destroy(): void {
+    this.orderDrag?.abort();
     this.clearBarContextHold();
     cancelAnimationFrame(this.raf);
     this.raf = 0;

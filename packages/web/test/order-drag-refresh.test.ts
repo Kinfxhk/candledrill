@@ -1,0 +1,670 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+interface FakePriceLine {
+  id: number;
+  price: number;
+  removed: boolean;
+  updates: number[];
+  applyOptions: (opts: { price?: number }) => void;
+}
+
+const priceLineState = {
+  nextId: 1,
+  all: [] as FakePriceLine[],
+  live: new Set<FakePriceLine>(),
+};
+
+// Simple linear coordinate mapping: price = 4000 - (y - 200) * 0.25  <=>  y = 200 + (4000 - price) / 0.25
+function priceToY(price: number): number {
+  return 200 + (4000 - price) / 0.25;
+}
+function yToPrice(y: number): number {
+  return 4000 - (y - 200) * 0.25;
+}
+
+vi.mock('lightweight-charts', () => {
+  const createChart = () => {
+    const candles = {
+      applyOptions: vi.fn(),
+      setData: vi.fn(),
+      update: vi.fn(),
+      data: () => [],
+      dataByIndex: () => null,
+      priceToCoordinate: (price: number) => priceToY(price),
+      coordinateToPrice: (y: number) => yToPrice(y),
+      createPriceLine: (opts: { price: number }) => {
+        const line: FakePriceLine = {
+          id: priceLineState.nextId++,
+          price: opts.price,
+          removed: false,
+          updates: [],
+          applyOptions(patch) {
+            if (patch.price !== undefined) {
+              line.price = patch.price;
+              line.updates.push(patch.price);
+            }
+          },
+        };
+        priceLineState.all.push(line);
+        priceLineState.live.add(line);
+        return line;
+      },
+      removePriceLine: (line: FakePriceLine) => {
+        line.removed = true;
+        priceLineState.live.delete(line);
+      },
+    };
+    const volume = {
+      applyOptions: vi.fn(),
+      setData: vi.fn(),
+      update: vi.fn(),
+    };
+    let seriesCount = 0;
+    return {
+      addSeries: () => (seriesCount++ === 0 ? candles : volume),
+      removeSeries: vi.fn(),
+      applyOptions: vi.fn(),
+      priceScale: () => ({
+        applyOptions: vi.fn(),
+        width: () => 60,
+        options: () => ({ autoScale: true }),
+        setAutoScale: vi.fn(),
+      }),
+      timeScale: () => ({
+        applyOptions: vi.fn(),
+        height: () => 26,
+        timeToIndex: () => null,
+        logicalToCoordinate: () => null,
+        coordinateToLogical: () => null,
+        subscribeVisibleLogicalRangeChange: vi.fn(),
+        getVisibleLogicalRange: () => null,
+        setVisibleLogicalRange: vi.fn(),
+        scrollToRealTime: vi.fn(),
+        fitContent: vi.fn(),
+      }),
+      subscribeCrosshairMove: vi.fn(),
+      clearCrosshairPosition: vi.fn(),
+      setCrosshairPosition: vi.fn(),
+      remove: vi.fn(),
+    };
+  };
+  return {
+    CandlestickSeries: 'CandlestickSeries',
+    HistogramSeries: 'HistogramSeries',
+    LineSeries: 'LineSeries',
+    ColorType: { Solid: 'solid' },
+    CrosshairMode: { Normal: 0 },
+    LineStyle: { Solid: 0, Dashed: 2 },
+    createChart,
+    createSeriesMarkers: () => ({ setMarkers: vi.fn() }),
+  };
+});
+
+class FakeElement {
+  tagName: string;
+  attrs = new Map<string, string>();
+  children: FakeElement[] = [];
+  parent: FakeElement | null = null;
+  textContent = '';
+  hidden = false;
+  dataset: Record<string, string> = {};
+  clientWidth = 800;
+  clientHeight = 500;
+  isConnected = true;
+  capturedPointers = new Set<number>();
+  listeners = new Map<string, Array<(ev: FakePointerEvent) => void>>();
+
+  constructor(tagName: string) {
+    this.tagName = tagName;
+  }
+
+  get className(): string {
+    return this.attrs.get('class') ?? '';
+  }
+
+  set className(val: string) {
+    this.attrs.set('class', val);
+  }
+
+  classList = {
+    contains: (name: string) => this.className.split(/\s+/).filter(Boolean).includes(name),
+    add: (...names: string[]) => {
+      const set = new Set(this.className.split(/\s+/).filter(Boolean));
+      for (const n of names) set.add(n);
+      this.className = [...set].join(' ');
+    },
+    remove: (...names: string[]) => {
+      const drop = new Set(names);
+      this.className = this.className
+        .split(/\s+/)
+        .filter((n) => n && !drop.has(n))
+        .join(' ');
+    },
+  };
+
+  setAttribute(k: string, v: string): void {
+    this.attrs.set(k, String(v));
+  }
+
+  getAttribute(k: string): string | null {
+    return this.attrs.get(k) ?? null;
+  }
+
+  removeAttribute(k: string): void {
+    this.attrs.delete(k);
+  }
+
+  append(...nodes: (FakeElement | string)[]): void {
+    for (const n of nodes) {
+      if (typeof n === 'string') {
+        this.textContent += n;
+      } else {
+        n.parent = this;
+        n.isConnected = this.isConnected;
+        this.children.push(n);
+      }
+    }
+  }
+
+  replaceChildren(...nodes: FakeElement[]): void {
+    for (const old of this.children) {
+      old.parent = null;
+      old.isConnected = false;
+    }
+    this.children = [];
+    this.append(...nodes);
+  }
+
+  remove(): void {
+    if (!this.parent) return;
+    this.parent.children = this.parent.children.filter((c) => c !== this);
+    this.parent = null;
+    this.isConnected = false;
+  }
+
+  addEventListener(type: string, fn: (ev: FakePointerEvent) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+
+  removeEventListener(type: string, fn: (ev: FakePointerEvent) => void): void {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    this.listeners.set(
+      type,
+      list.filter((f) => f !== fn),
+    );
+  }
+
+  dispatch(type: string, ev: Partial<FakePointerEvent> = {}): void {
+    const full: FakePointerEvent = {
+      clientX: 0,
+      clientY: 0,
+      pointerId: 1,
+      currentTarget: this,
+      target: this,
+      stopPropagation: vi.fn(),
+      preventDefault: vi.fn(),
+      ...ev,
+    };
+    for (const fn of [...(this.listeners.get(type) ?? [])]) fn(full);
+  }
+
+  setPointerCapture(id: number): void {
+    this.capturedPointers.add(id);
+  }
+
+  hasPointerCapture(id: number): boolean {
+    return this.capturedPointers.has(id);
+  }
+
+  releasePointerCapture(id: number): void {
+    this.capturedPointers.delete(id);
+  }
+
+  getBoundingClientRect() {
+    return { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight };
+  }
+
+  private matchesSimple(sel: string): boolean {
+    const s = sel.trim();
+    const attrMatches = [...s.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)];
+    const base = s.replace(/\[[^\]]+\]/g, '');
+    const parts = base.split('.').filter(Boolean);
+    const hasTag = base.length > 0 && !base.startsWith('.');
+    const tag = hasTag ? parts[0] : null;
+    const classes = hasTag ? parts.slice(1) : parts;
+    if (tag && this.tagName !== tag) return false;
+    for (const cls of classes) {
+      if (!this.classList.contains(cls)) return false;
+    }
+    for (const m of attrMatches) {
+      const k = m[1]!;
+      const expected = m[2];
+      const actual = this.getAttribute(k);
+      if (actual === null) return false;
+      if (expected !== undefined && actual !== expected) return false;
+    }
+    return true;
+  }
+
+  private allDescendants(): FakeElement[] {
+    const out: FakeElement[] = [];
+    const walk = (el: FakeElement) => {
+      for (const c of el.children) {
+        out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+
+  querySelectorAll(selector: string): FakeElement[] {
+    const selectors = selector.split(',').map((s) => s.trim());
+    const all = this.allDescendants();
+    return all.filter((el) => selectors.some((s) => el.matchesSimple(s)));
+  }
+
+  querySelector(selector: string): FakeElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+}
+
+interface FakePointerEvent {
+  clientX: number;
+  clientY: number;
+  pointerId: number;
+  currentTarget: FakeElement;
+  target: FakeElement;
+  stopPropagation: () => void;
+  preventDefault: () => void;
+}
+
+class FakeWindow {
+  listeners = new Map<string, Array<(ev: FakePointerEvent) => void>>();
+  addEventListener(type: string, fn: (ev: FakePointerEvent) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+  removeEventListener(type: string, fn: (ev: FakePointerEvent) => void): void {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    this.listeners.set(
+      type,
+      list.filter((f) => f !== fn),
+    );
+  }
+  dispatch(type: string, ev: Partial<FakePointerEvent> = {}): void {
+    const full: FakePointerEvent = {
+      clientX: 0,
+      clientY: 0,
+      pointerId: 1,
+      currentTarget: new FakeElement('div'),
+      target: new FakeElement('div'),
+      stopPropagation: vi.fn(),
+      preventDefault: vi.fn(),
+      ...ev,
+    };
+    for (const fn of [...(this.listeners.get(type) ?? [])]) fn(full);
+  }
+  matchMedia() {
+    return { matches: false };
+  }
+}
+
+describe('PriceChart order drag across price-line refreshes', () => {
+  let fakeWin: FakeWindow;
+  let container: FakeElement;
+
+  beforeEach(() => {
+    priceLineState.nextId = 1;
+    priceLineState.all = [];
+    priceLineState.live.clear();
+    fakeWin = new FakeWindow();
+    container = new FakeElement('div');
+    const storage = new Map<string, string>();
+    vi.stubGlobal('Element', FakeElement);
+    vi.stubGlobal('window', fakeWin);
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    });
+    vi.stubGlobal('getComputedStyle', () => ({
+      getPropertyValue: () => '#888888',
+    }));
+    vi.stubGlobal('document', {
+      documentElement: new FakeElement('html'),
+      createElement: (tag: string) => new FakeElement(tag),
+      createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
+    });
+    vi.stubGlobal('requestAnimationFrame', () => 1);
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  async function makeChart() {
+    const { PriceChart } = await import('../src/chart.js');
+    const chart = new PriceChart(container as unknown as HTMLElement);
+    chart.setTickSize(0.25);
+    return chart;
+  }
+
+  it('rebinds the active price line, keeps pointer capture, and preserves grab offset across setPriceLines', async () => {
+    const chart = await makeChart();
+    const submitted: Array<{ orderId: number; price: number }> = [];
+    chart.onOrderLineDrag(async (orderId, price) => {
+      submitted.push({ orderId, price });
+    });
+
+    // Tight bracket: TP at 4000.50 (lineY=198), SL at 3999.50 (lineY=202) -> collision shifts pills.
+    chart.setPriceLines([
+      {
+        orderId: 10,
+        role: 'take-profit',
+        price: 4000.5,
+        reference: 4000,
+        color: '#089981',
+        title: 'TP -1',
+        dashed: true,
+      },
+      {
+        orderId: 11,
+        role: 'stop-loss',
+        price: 3999.5,
+        reference: 4000,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+
+    const overlay = container.querySelector('svg.draw-overlay')!;
+    const slBefore = overlay.querySelector('g.bracket-marker[data-order-id="11"]')!;
+    const slHit = slBefore.querySelector('rect.bracket-marker-hit')!;
+    const grabbedY = Number(slHit.getAttribute('y')) + 20; // off-center & collision-shifted grab
+    const oldSlLine = priceLineState.all[1]!;
+    expect(oldSlLine.price).toBe(3999.5);
+
+    // Grab SL pill and drag down 4px (= -1.00 = -4 ticks -> 3998.50).
+    slBefore.dispatch('pointerdown', { clientX: 700, clientY: grabbedY, pointerId: 7 });
+    expect(overlay.classList.contains('dragging')).toBe(true);
+    expect(slBefore.hasPointerCapture(7)).toBe(true);
+
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: grabbedY + 4, pointerId: 7 });
+    expect(oldSlLine.price).toBe(3998.5);
+
+    // Replay/live-sim tick refreshes price lines with a new lastClose (4001) and server SL (3999.5).
+    chart.setPriceLines([
+      {
+        orderId: 10,
+        role: 'take-profit',
+        price: 4000.5,
+        reference: 4001,
+        color: '#089981',
+        title: 'TP -1',
+        dashed: true,
+      },
+      {
+        orderId: 11,
+        role: 'stop-loss',
+        price: 3999.5,
+        reference: 4001,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+
+    // Old line was removed, new live line starts at the in-progress dragged price (3998.5),
+    // and the captured SVG element was updated in place (not replaced).
+    expect(oldSlLine.removed).toBe(true);
+    const liveSlLine = [...priceLineState.live][1]!;
+    expect(liveSlLine).not.toBe(oldSlLine);
+    expect(liveSlLine.price).toBe(3998.5);
+    expect(overlay.querySelector('g.bracket-marker[data-order-id="11"]')).toBe(slBefore);
+    expect(slBefore.querySelector('text')!.textContent).toBe('SL -10t');
+
+    // Drag another 4px down (= -1.00 -> 3997.50): mutates the NEW live line, never the removed one.
+    const oldUpdateCount = oldSlLine.updates.length;
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: grabbedY + 8, pointerId: 7 });
+    expect(oldSlLine.updates.length).toBe(oldUpdateCount);
+    expect(liveSlLine.price).toBe(3997.5);
+    expect(slBefore.querySelector('text')!.textContent).toBe('SL -14t');
+
+    // Release commits 3997.50.
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: grabbedY + 8, pointerId: 7 });
+    await Promise.resolve();
+    expect(submitted).toEqual([{ orderId: 11, price: 3997.5 }]);
+    expect(overlay.classList.contains('dragging')).toBe(false);
+    chart.destroy();
+  });
+
+  it('snaps back to the latest refreshed server price on pointercancel', async () => {
+    const chart = await makeChart();
+    const handler = vi.fn(async () => {});
+    chart.onOrderLineDrag(handler);
+
+    chart.setPriceLines([
+      {
+        orderId: 21,
+        role: 'stop-loss',
+        price: 3995,
+        reference: 4000,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+
+    const overlay = container.querySelector('svg.draw-overlay')!;
+    const sl = overlay.querySelector('g.bracket-marker[data-order-id="21"]')!;
+    const oldLine = priceLineState.all[0]!;
+    const startY = priceToY(3995);
+
+    sl.dispatch('pointerdown', { clientX: 700, clientY: startY, pointerId: 2 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: startY + 8, pointerId: 2 });
+    expect(oldLine.price).toBe(3993);
+
+    // Trailing stop tightened the server price to 3997 while user is still dragging.
+    chart.setPriceLines([
+      {
+        orderId: 21,
+        role: 'stop-loss',
+        price: 3997,
+        reference: 4002,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+    const refreshedLine = [...priceLineState.live][0]!;
+    expect(refreshedLine.price).toBe(3993);
+
+    // Cancelling snaps the live refreshed line back to 3997 without touching the removed line.
+    const oldUpdates = oldLine.updates.length;
+    fakeWin.dispatch('pointercancel', { clientX: 700, clientY: startY + 8, pointerId: 2 });
+    expect(oldLine.updates.length).toBe(oldUpdates);
+    expect(refreshedLine.price).toBe(3997);
+    expect(handler).not.toHaveBeenCalled();
+    chart.destroy();
+  });
+
+  it('aborts the drag cleanly when setPriceLines removes the dragged order', async () => {
+    const chart = await makeChart();
+    const handler = vi.fn(async () => {});
+    chart.onOrderLineDrag(handler);
+
+    chart.setPriceLines([
+      {
+        orderId: 31,
+        role: 'stop-loss',
+        price: 3995,
+        reference: 4000,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+
+    const overlay = container.querySelector('svg.draw-overlay')!;
+    const sl = overlay.querySelector('g.bracket-marker[data-order-id="31"]')!;
+    const oldLine = priceLineState.all[0]!;
+    const startY = priceToY(3995);
+
+    sl.dispatch('pointerdown', { clientX: 700, clientY: startY, pointerId: 3 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: startY + 8, pointerId: 3 });
+    expect(overlay.classList.contains('dragging')).toBe(true);
+
+    // Order fills during playback/live-sim -> removed from price lines.
+    chart.setPriceLines([]);
+
+    expect(overlay.classList.contains('dragging')).toBe(false);
+    expect(sl.hasPointerCapture(3)).toBe(false);
+    expect(overlay.querySelector('g.bracket-marker[data-order-id="31"]')).toBeNull();
+
+    // Subsequent pointer events are ignored and do not mutate removed lines or submit edits.
+    const oldUpdates = oldLine.updates.length;
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: startY + 20, pointerId: 3 });
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: startY + 20, pointerId: 3 });
+    await Promise.resolve();
+    expect(oldLine.updates.length).toBe(oldUpdates);
+    expect(handler).not.toHaveBeenCalled();
+    chart.destroy();
+  });
+
+  it('does not touch a detached price line if a rejected submit raced with setPriceLines', async () => {
+    const chart = await makeChart();
+    let rejectSubmit!: (err: Error) => void;
+    chart.onOrderLineDrag(
+      () =>
+        new Promise<void>((_res, rej) => {
+          rejectSubmit = rej;
+        }),
+    );
+
+    chart.setPriceLines([
+      {
+        orderId: 41,
+        role: 'stop-loss',
+        price: 3995,
+        reference: 4000,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+
+    const overlay = container.querySelector('svg.draw-overlay')!;
+    const sl = overlay.querySelector('g.bracket-marker[data-order-id="41"]')!;
+    const oldLine = priceLineState.all[0]!;
+    const startY = priceToY(3995);
+
+    sl.dispatch('pointerdown', { clientX: 700, clientY: startY, pointerId: 4 });
+    fakeWin.dispatch('pointermove', { clientX: 700, clientY: startY + 8, pointerId: 4 });
+    fakeWin.dispatch('pointerup', { clientX: 700, clientY: startY + 8, pointerId: 4 });
+
+    // While modifyOrder is awaiting server response, a new bar refreshes price lines.
+    chart.setPriceLines([
+      {
+        orderId: 41,
+        role: 'stop-loss',
+        price: 3996,
+        reference: 4001,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+    const freshLine = [...priceLineState.live][0]!;
+    const oldUpdates = oldLine.updates.length;
+
+    rejectSubmit(new Error('rejected'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(oldLine.updates.length).toBe(oldUpdates);
+    expect(freshLine.price).toBe(3996);
+    chart.destroy();
+  });
+
+  it('keeps entry order handles synced across refresh, prunes removed siblings, and renders new orders after drag', async () => {
+    const chart = await makeChart();
+    const submitted: Array<{ orderId: number; price: number }> = [];
+    chart.onOrderLineDrag(async (orderId, price) => {
+      submitted.push({ orderId, price });
+    });
+
+    chart.setPriceLines([
+      {
+        orderId: 51,
+        role: 'entry',
+        price: 3998,
+        color: '#2962ff',
+        title: 'limit +1',
+        dashed: true,
+      },
+      {
+        orderId: 52,
+        role: 'stop-loss',
+        price: 3990,
+        reference: 4000,
+        color: '#f23645',
+        title: 'SL -1',
+        dashed: true,
+      },
+    ]);
+
+    const overlay = container.querySelector('svg.draw-overlay')!;
+    const handle = overlay.querySelector('rect.order-handle[data-order-id="51"]')!;
+    const oldEntryLine = priceLineState.all[0]!;
+    const startY = priceToY(3998);
+
+    handle.dispatch('pointerdown', { clientX: 720, clientY: startY, pointerId: 5 });
+    fakeWin.dispatch('pointermove', { clientX: 720, clientY: startY + 4, pointerId: 5 });
+    expect(oldEntryLine.price).toBe(3997);
+
+    // Refresh drops sibling 52 and introduces new order 53 while 51 is still being dragged.
+    chart.setPriceLines([
+      {
+        orderId: 51,
+        role: 'entry',
+        price: 3998,
+        color: '#2962ff',
+        title: 'limit +1',
+        dashed: true,
+      },
+      {
+        orderId: 53,
+        role: 'take-profit',
+        price: 4010,
+        reference: 4000,
+        color: '#089981',
+        title: 'TP -1',
+        dashed: true,
+      },
+    ]);
+
+    const liveEntryLine = [...priceLineState.live][0]!;
+    expect(liveEntryLine.price).toBe(3997);
+    expect(overlay.querySelector('rect.order-handle[data-order-id="51"]')).toBe(handle);
+    expect(overlay.querySelector('g.bracket-marker[data-order-id="52"]')).toBeNull();
+
+    fakeWin.dispatch('pointermove', { clientX: 720, clientY: startY + 8, pointerId: 5 });
+    expect(liveEntryLine.price).toBe(3996);
+
+    fakeWin.dispatch('pointerup', { clientX: 720, clientY: startY + 8, pointerId: 5 });
+    await Promise.resolve();
+    expect(submitted).toEqual([{ orderId: 51, price: 3996 }]);
+    // Full overlay reconciliation after drag renders the newly arrived order 53.
+    expect(overlay.querySelector('g.bracket-marker[data-order-id="53"]')).not.toBeNull();
+    chart.destroy();
+  });
+});
