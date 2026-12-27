@@ -432,7 +432,8 @@ export class PracticeView {
     });
     const split = btn('pr.split', '', 'btn-split');
     split.setAttribute('aria-pressed', 'false');
-    const link = el('label', { class: 'row muted' });
+    const link = el('label', { class: 'row muted tb-link' });
+    link.hidden = true;
     const linkBox = el('input', { type: 'checkbox', 'data-testid': 'link-charts' });
     linkBox.checked = this.linkCharts;
     link.append(linkBox, el('span', { 'data-i18n': 'pr.syncTime' }, t('pr.syncTime')));
@@ -481,9 +482,9 @@ export class PracticeView {
       });
       this.tfSwitcher.append(tfBtn);
     }
-    const toolbar = el(
+    const identity = el(
       'div',
-      { class: 'toolbar' },
+      { class: 'tb-identity' },
       el('strong', {}, m.name),
       m.settings.blind
         ? el(
@@ -495,7 +496,14 @@ export class PracticeView {
             },
             t('pr.blindBadge'),
           )
-        : el('span', { class: 'muted' }, m.settings.symbol),
+        : el('span', { class: 'muted tb-symbol' }, m.settings.symbol),
+    );
+    const jumpGroup = el('span', { class: 'tb-wide tb-jump row' }, jumpLabel, jumpBtn);
+    const jumpSep = el('span', { class: 'sep tb-wide tb-jump-sep' });
+    const toolbar = el(
+      'div',
+      { class: 'toolbar' },
+      identity,
       this.tfSwitcher,
       reveal,
       el(
@@ -513,15 +521,18 @@ export class PracticeView {
           speed,
         ),
       ),
-      this.simToggle(),
-      saveCp,
-      el('span', { class: 'sep tb-wide' }),
-      el('span', { class: 'tb-wide row' }, jumpLabel, jumpBtn),
+      el(
+        'div',
+        { class: 'tb-tools' },
+        this.simToggle(),
+        saveCp,
+        el('span', { class: 'row tb-split' }, split),
+        link,
+      ),
+      jumpSep,
+      jumpGroup,
       returnLive,
       reviewStatus,
-      el('span', { class: 'sep tb-wide' }),
-      el('span', { class: 'row tb-split' }, split),
-      el('span', { class: 'tb-wide row' }, link),
       el('span', { class: 'spacer' }),
       replayState,
       this.kpiStrip,
@@ -571,6 +582,8 @@ export class PracticeView {
     // Blind: no calendar jump (it would show dates); stepping and playing are enough.
     jumpLabel.hidden = this.blindHidden;
     jumpBtn.hidden = this.blindHidden;
+    jumpGroup.hidden = this.blindHidden;
+    jumpSep.hidden = this.blindHidden;
     const tradeBar = this.buildTradeBar();
     const workspace = el(
       'div',
@@ -601,6 +614,8 @@ export class PracticeView {
       reveal,
       revealBanner,
       jumpLabel,
+      jumpGroup,
+      jumpSep,
       link,
       back,
       barBack,
@@ -736,6 +751,7 @@ export class PracticeView {
     const on = this.panes.length > 1;
     this.els.link!.hidden = !on;
     charts.classList.toggle('split', on);
+    this.els.split!.closest('.toolbar')?.classList.toggle('is-split', on);
     this.els.split!.setAttribute('aria-pressed', String(on));
     localStorage.setItem('candledrill.split', on ? '1' : '0');
   }
@@ -2935,6 +2951,8 @@ export class PracticeView {
     }
     if (this.els.jumpLabel) this.els.jumpLabel.hidden = this.blindHidden;
     if (this.els.jumpBtn) this.els.jumpBtn.hidden = this.blindHidden;
+    if (this.els.jumpGroup) this.els.jumpGroup.hidden = this.blindHidden;
+    if (this.els.jumpSep) this.els.jumpSep.hidden = this.blindHidden;
     const ji = this.els.jumpInput as HTMLInputElement | undefined;
     // Leave a focused field alone so a past time can be submitted as "replay from here".
     if (

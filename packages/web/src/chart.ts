@@ -162,6 +162,163 @@ export function bracketMarkerSize(coarse: boolean): { w: number; h: number } {
   return coarse ? { w: 88, h: 44 } : { w: 72, h: 28 };
 }
 
+export interface BracketMarkerInput {
+  orderId: number;
+  role: 'stop-loss' | 'take-profit';
+  lineY: number;
+  width: number;
+  height: number;
+}
+
+export interface BracketMarkerPlacement {
+  orderId: number;
+  x: number;
+  top: number;
+  centerY: number;
+  lineY: number;
+  width: number;
+  height: number;
+  staggered: boolean;
+}
+
+/**
+ * Resolve overlapping protective SL/TP marker boxes near the price axis.
+ * Uses cluster-centered vertical separation first (minimum displacement, keeps each pill on the
+ * natural side of its price line), and falls back to horizontal column staggering only when the
+ * plot is too short to stack all markers vertically.
+ */
+export function layoutBracketMarkers(
+  items: readonly BracketMarkerInput[],
+  plotW: number,
+  plotH: number,
+  coarse: boolean,
+): BracketMarkerPlacement[] {
+  if (items.length === 0) return [];
+  const rightPad = 12;
+  const gapY = coarse ? 6 : 4;
+  const padTop = 6;
+  const padBottom = 6;
+  const colGap = 6;
+  const availH = Math.max(0, plotH - padTop - padBottom);
+  const sorted = [...items].sort((a, b) => {
+    if (a.lineY !== b.lineY) return a.lineY - b.lineY;
+    if (a.role !== b.role) return a.role === 'take-profit' ? -1 : 1;
+    return a.orderId - b.orderId;
+  });
+
+  const totalNeeded =
+    sorted.reduce((sum, item) => sum + item.height, 0) + Math.max(0, sorted.length - 1) * gapY;
+
+  if (totalNeeded <= availH) {
+    interface Cluster {
+      items: BracketMarkerInput[];
+      totalH: number;
+      meanY: number;
+      top: number;
+    }
+    const maxTopFor = (h: number) => Math.max(padTop, plotH - padBottom - h);
+    const makeCluster = (list: BracketMarkerInput[]): Cluster => {
+      const totalH = list.reduce((s, it) => s + it.height, 0) + Math.max(0, list.length - 1) * gapY;
+      const meanY = list.reduce((s, it) => s + it.lineY, 0) / list.length;
+      const rawTop = meanY - totalH / 2;
+      return {
+        items: list,
+        totalH,
+        meanY,
+        top: Math.max(padTop, Math.min(maxTopFor(totalH), rawTop)),
+      };
+    };
+
+    const clusters: Cluster[] = [];
+    for (const item of sorted) {
+      let current = makeCluster([item]);
+      while (clusters.length > 0) {
+        const prev = clusters[clusters.length - 1]!;
+        if (prev.top + prev.totalH + gapY <= current.top) break;
+        clusters.pop();
+        current = makeCluster([...prev.items, ...current.items]);
+      }
+      clusters.push(current);
+    }
+
+    const out: BracketMarkerPlacement[] = [];
+    for (const c of clusters) {
+      let y = c.top;
+      for (const item of c.items) {
+        out.push({
+          orderId: item.orderId,
+          x: Math.max(4, plotW - item.width - rightPad),
+          top: y,
+          centerY: y + item.height / 2,
+          lineY: item.lineY,
+          width: item.width,
+          height: item.height,
+          staggered: false,
+        });
+        y += item.height + gapY;
+      }
+    }
+    return out;
+  }
+
+  // Fallback for very short plots: assign rightmost non-overlapping column per marker.
+  const columns: { top: number; bottom: number }[][] = [];
+  const maxW = Math.max(...sorted.map((it) => it.width));
+  return sorted.map((item) => {
+    const maxTop = Math.max(padTop, plotH - padBottom - item.height);
+    const top = Math.max(padTop, Math.min(maxTop, item.lineY - item.height / 2));
+    const bottom = top + item.height;
+    let colIdx = 0;
+    for (; colIdx < columns.length; colIdx++) {
+      const col = columns[colIdx]!;
+      const collides = col.some((box) => top < box.bottom + gapY && bottom + gapY > box.top);
+      if (!collides) break;
+    }
+    if (!columns[colIdx]) columns[colIdx] = [];
+    columns[colIdx]!.push({ top, bottom });
+    return {
+      orderId: item.orderId,
+      x: Math.max(4, plotW - rightPad - item.width - colIdx * (maxW + colGap)),
+      top,
+      centerY: top + item.height / 2,
+      lineY: item.lineY,
+      width: item.width,
+      height: item.height,
+      staggered: colIdx > 0,
+    };
+  });
+}
+
+/**
+ * Target Y on the price scale during an order-line drag: preserves the initial grab offset
+ * between the pointer and the true order price line so grabbing a collision-shifted SL/TP pill
+ * (or off-center pill edge) never jumps the order price on first movement.
+ */
+export function orderDragLineY(
+  pointerY: number,
+  startPointerY: number,
+  startLineY: number | null,
+): number {
+  return startLineY !== null ? startLineY + (pointerY - startPointerY) : pointerY;
+}
+
+/**
+ * Elbow connector path and right-edge anchor dot linking a collision-shifted or horizontally
+ * staggered bracket pill back to its true price line. Returns null when the pill sits directly
+ * on its line.
+ */
+export function bracketConnectorPath(
+  place: BracketMarkerPlacement,
+  plotW: number,
+): { d: string; cx: number; cy: number } | null {
+  if (Math.abs(place.centerY - place.lineY) <= 1.5 && !place.staggered) return null;
+  const startX = place.x + place.width;
+  const endX = Math.max(startX + 4, plotW - 3);
+  const midX = startX + Math.min(6, Math.max(2, (endX - startX) / 2));
+  const d = `M${startX} ${place.centerY} L${midX} ${place.centerY} L${midX} ${place.lineY} L${endX} ${place.lineY}`;
+  return { d, cx: endX, cy: place.lineY };
+}
+
 export interface MarkerSpec {
   time: number; // real (unshifted) Unix seconds, already snapped to this chart's bars
   side: 'buy' | 'sell';
@@ -354,13 +511,27 @@ export class PriceChart {
   private labeler: ((d: Extract<Drawing, { kind: 'position' }>) => string) | undefined;
   private orderLineSpecs: PriceLineSpec[] = [];
   private orderLineById = new Map<number, IPriceLine>();
+  private orderServerPrice = new Map<number, number>();
+  private orderPendingSubmits = new Map<number, Set<number>>();
+  private orderAcceptedSubmit = new Map<number, number>();
+  private orderSubmitSeq = 0;
+  private priceLinesSeq = 0;
   private orderDragHandler: ((orderId: number, price: number) => Promise<void>) | undefined;
   private orderDrag: {
     orderId: number;
     startPrice: number;
+    serverPrice: number;
+    currentPrice: number;
+    moved: boolean;
+    startPointerY: number;
+    lastPointerY: number;
+    startLineY: number | null;
+    lastLineY: number | null;
+    lastScaleSpan: number | null;
+    spec: PriceLineSpec;
     priceLine: IPriceLine;
     handle: SVGRectElement | null;
-    label: SVGTextElement | null;
+    abort: () => void;
   } | null = null;
   private barContextTimer: ReturnType<typeof setTimeout> | undefined;
   private barHoldStart: { x: number; y: number; target: Element | null } | null = null;
@@ -495,6 +666,7 @@ export class PriceChart {
     // 0.25 and makes lightweight-charts print 4145.75 as 4145.5.
     const precision = tickDecimals(tickSize);
     this.candles.applyOptions({ priceFormat: { type: 'price', precision, minMove: tickSize } });
+    this.syncOrderDragScale();
   }
 
   setTimeShift(seconds: number): void {
@@ -511,6 +683,7 @@ export class PriceChart {
     this.indicatorConfig = config;
     this.indicatorAgg = agg;
     this.renderIndicators();
+    this.syncOrderDragScale();
   }
 
   /** Show a large anchor and rubber-band line while waiting for the second click. */
@@ -605,6 +778,7 @@ export class PriceChart {
         : ts.timeToIndex(shown, true);
     if (idx === null || Math.abs(Number(idx) - r.to) < 1) return;
     ts.setVisibleLogicalRange({ from: Number(idx) - width, to: Number(idx) });
+    this.syncOrderDragScale();
   }
 
   private ts(time: number): UTCTimestamp {
@@ -633,6 +807,7 @@ export class PriceChart {
     this.renderLegend(null);
     this.indicatorBars = [...bars];
     this.renderIndicators();
+    this.syncOrderDragScale();
   }
 
   /** Append or update the last bar (bar.time must be >= the last bar time). */
@@ -648,13 +823,15 @@ export class PriceChart {
     this.lastBarTime = b.time;
     this.lastOhlc = b;
     this.renderLegend(null);
-    if (this.indicatorBars.length && b.time < this.indicatorBars.at(-1)!.time) return;
-    if (this.indicatorBars.length && b.time === this.indicatorBars.at(-1)!.time) {
-      this.indicatorBars[this.indicatorBars.length - 1] = b;
-    } else {
-      this.indicatorBars.push(b);
+    if (!this.indicatorBars.length || b.time >= this.indicatorBars.at(-1)!.time) {
+      if (this.indicatorBars.length && b.time === this.indicatorBars.at(-1)!.time) {
+        this.indicatorBars[this.indicatorBars.length - 1] = b;
+      } else {
+        this.indicatorBars.push(b);
+      }
+      this.renderIndicators();
     }
-    this.renderIndicators();
+    this.syncOrderDragScale();
   }
 
   get lastTime(): number | undefined {
@@ -674,23 +851,58 @@ export class PriceChart {
   }
 
   setPriceLines(lines: readonly PriceLineSpec[]): void {
+    this.priceLinesSeq += 1;
+    const drag = this.orderDrag;
+    const nextSpecs = lines.map((l) => ({ ...l }));
+    this.orderServerPrice.clear();
+    this.orderPendingSubmits.clear();
+    this.orderAcceptedSubmit.clear();
+    for (const l of nextSpecs) {
+      if (l.orderId !== undefined) this.orderServerPrice.set(l.orderId, l.price);
+    }
+    const activeSpec = drag ? nextSpecs.find((l) => l.orderId === drag.orderId) : undefined;
+    if (drag && !activeSpec) {
+      // The dragged order was filled, cancelled, or removed by a rewind/refresh: terminate the
+      // drag cleanly before rebuilding so no stale line or ghost pill lingers.
+      drag.abort();
+    } else if (drag && activeSpec) {
+      // Track the latest authoritative price for cancel/reject rollback while preserving the
+      // user's in-progress dragged price on the refreshed spec and price line.
+      drag.serverPrice = activeSpec.price;
+      activeSpec.price = drag.currentPrice;
+      drag.spec = activeSpec;
+    }
+
     for (const pl of this.priceLines) this.candles.removePriceLine(pl);
-    this.orderLineSpecs = [...lines];
+    this.orderLineSpecs = nextSpecs;
     this.orderLineById.clear();
-    this.priceLines = lines.map((l) => {
+    this.priceLines = nextSpecs.map((l) => {
+      // Protective SL/TP orders draw an interactive SVG pill on the plot; omit Lightweight
+      // Charts' built-in title box so it never peeks out behind or collides with the pill.
+      const hasBracketPill =
+        l.orderId !== undefined && (l.role === 'stop-loss' || l.role === 'take-profit');
       const pl = this.candles.createPriceLine({
         price: l.price,
         color: l.color,
         lineWidth: (l.lineWidth ?? 1) as 1 | 2 | 3 | 4,
         lineStyle: l.dashed ? LineStyle.Dashed : LineStyle.Solid,
         axisLabelVisible: l.axisLabel !== false,
-        title: l.title,
+        title: hasBracketPill ? '' : l.title,
       });
       if (l.orderId !== undefined) this.orderLineById.set(l.orderId, pl);
       return pl;
     });
-    this.overlaySig = '';
-    this.renderOverlay();
+
+    if (this.orderDrag && activeSpec) {
+      const refreshedLine = this.orderLineById.get(this.orderDrag.orderId);
+      if (refreshedLine) this.orderDrag.priceLine = refreshedLine;
+      this.reanchorOrderDrag();
+      // Keep the captured DOM node alive and update labels/positions in place.
+      this.syncOrderOverlayInPlace();
+    } else {
+      this.overlaySig = '';
+      this.renderOverlay();
+    }
     if (
       !this.raf &&
       (this.drawings.length || this.orderLineSpecs.some((l) => l.orderId !== undefined))
@@ -829,6 +1041,10 @@ export class PriceChart {
   }
 
   private renderOverlay(): void {
+    if (this.orderDrag) {
+      this.syncOrderDragScale();
+      return;
+    }
     const w = this.overlay.clientWidth;
     const plotW = Math.max(0, w - this.chart.priceScale('right').width());
     const pts = this.drawings.map((d) => {
@@ -848,7 +1064,8 @@ export class PriceChart {
     const orderPts = this.orderLineSpecs.map((l) =>
       l.orderId === undefined ? null : this.yOf(l.price),
     );
-    const sig = `${w}|${this.selected}|${JSON.stringify(pts)}|${this.drag ? JSON.stringify(this.drawings) : ''}|${JSON.stringify(orderPts)}|${this.orderDrag?.orderId ?? ''}|${JSON.stringify(this.pendingAnchor)}|${JSON.stringify(this.crosshair)}`;
+    const h = this.overlay.clientHeight;
+    const sig = `${w}|${h}|${this.selected}|${JSON.stringify(pts)}|${this.drag ? JSON.stringify(this.drawings) : ''}|${JSON.stringify(orderPts)}|${JSON.stringify(this.pendingAnchor)}|${JSON.stringify(this.crosshair)}`;
     if (sig === this.overlaySig) return;
     this.overlaySig = sig;
     const nodes: SVGElement[] = [];
@@ -1233,16 +1450,16 @@ export class PriceChart {
     const g = svg('g', { 'clip-path': `url(#${clipId})` });
     g.append(...nodes);
     const orderGroup = svg('g', { class: 'order-handles' });
+    const linkGroup = svg('g', { class: 'bracket-links' });
+    orderGroup.append(linkGroup);
     const coarse = this.coarsePointer();
+    const plotH = Math.max(40, this.overlay.clientHeight - this.chart.timeScale().height());
     for (const spec of this.orderLineSpecs) {
       const orderId = spec.orderId;
       if (orderId === undefined) continue;
+      if (spec.role === 'stop-loss' || spec.role === 'take-profit') continue;
       const y = this.yOf(spec.price);
       if (y === null) continue;
-      if (spec.role === 'stop-loss' || spec.role === 'take-profit') {
-        orderGroup.append(this.bracketMarker(spec, orderId, y, plotW, coarse));
-        continue;
-      }
       const h = svg('rect', {
         x: Math.max(4, plotW - 16),
         y: y - 5,
@@ -1258,7 +1475,223 @@ export class PriceChart {
       h.addEventListener('pointerdown', (ev) => this.startOrderDrag(ev, orderId));
       orderGroup.append(h);
     }
+    const { placements, specByOrder } = this.computeBracketPlacements(plotW, plotH, coarse);
+    for (const place of placements) {
+      const item = specByOrder.get(place.orderId);
+      if (!item) continue;
+      const conn = bracketConnectorPath(place, plotW);
+      linkGroup.append(
+        svg('path', {
+          d: conn ? conn.d : 'M0 0',
+          stroke: item.spec.color,
+          class: 'bracket-marker-link',
+          'data-link-order-id': String(item.orderId),
+          ...(conn ? {} : { style: 'display: none' }),
+        }),
+        svg('circle', {
+          cx: conn ? conn.cx : 0,
+          cy: conn ? conn.cy : 0,
+          r: 2.2,
+          fill: item.spec.color,
+          class: 'bracket-marker-dot',
+          'data-dot-order-id': String(item.orderId),
+          ...(conn ? {} : { style: 'display: none' }),
+        }),
+      );
+      orderGroup.append(this.bracketMarker(item.spec, item.orderId, item.labelText, place, coarse));
+    }
     this.overlay.replaceChildren(defs, g, orderGroup);
+  }
+
+  private computeBracketPlacements(plotW: number, plotH: number, coarse: boolean) {
+    const size = bracketMarkerSize(coarse);
+    const charW = coarse ? 8.2 : 7.4;
+    const bracketSpecs: {
+      spec: PriceLineSpec;
+      orderId: number;
+      role: 'stop-loss' | 'take-profit';
+      labelText: string;
+      input: BracketMarkerInput;
+    }[] = [];
+    for (const spec of this.orderLineSpecs) {
+      const orderId = spec.orderId;
+      if (orderId === undefined) continue;
+      if (spec.role !== 'stop-loss' && spec.role !== 'take-profit') continue;
+      const y = this.yOf(spec.price);
+      if (y === null) continue;
+      const labelText = bracketMarkerLabel(
+        spec.role,
+        spec.price,
+        spec.reference ?? spec.price,
+        this.tick,
+      );
+      const width = Math.max(size.w, Math.ceil(labelText.length * charW + 16));
+      bracketSpecs.push({
+        spec,
+        orderId,
+        role: spec.role,
+        labelText,
+        input: {
+          orderId,
+          role: spec.role,
+          lineY: y,
+          width,
+          height: size.h,
+        },
+      });
+    }
+    const placements = layoutBracketMarkers(
+      bracketSpecs.map((b) => b.input),
+      plotW,
+      plotH,
+      coarse,
+    );
+    const specByOrder = new Map(bracketSpecs.map((b) => [b.orderId, b]));
+    return { placements, specByOrder };
+  }
+
+  private syncBracketMarkersInPlace(): void {
+    const w = this.overlay.clientWidth;
+    const plotW = Math.max(0, w - this.chart.priceScale('right').width());
+    const plotH = Math.max(40, this.overlay.clientHeight - this.chart.timeScale().height());
+    const coarse = this.coarsePointer();
+    const { placements, specByOrder } = this.computeBracketPlacements(plotW, plotH, coarse);
+    for (const place of placements) {
+      const item = specByOrder.get(place.orderId);
+      if (!item) continue;
+      const g = this.overlay.querySelector(`g.bracket-marker[data-order-id="${place.orderId}"]`);
+      if (g) {
+        const hit = g.querySelector('rect.bracket-marker-hit');
+        if (hit) {
+          hit.setAttribute('x', String(place.x));
+          hit.setAttribute('y', String(place.top));
+          hit.setAttribute('width', String(place.width));
+          hit.setAttribute('height', String(place.height));
+        }
+        const label = g.querySelector('text');
+        if (label) {
+          label.setAttribute('x', String(place.x + place.width / 2));
+          label.setAttribute('y', String(place.centerY));
+          label.textContent = item.labelText;
+        }
+        const tip = g.querySelector('title');
+        if (tip) {
+          const distPart = item.labelText.split(' ')[1];
+          tip.textContent = distPart ? `${item.spec.title} (${distPart})` : item.spec.title;
+        }
+      }
+      const conn = bracketConnectorPath(place, plotW);
+      const linkEl = this.overlay.querySelector<SVGPathElement>(
+        `path.bracket-marker-link[data-link-order-id="${place.orderId}"]`,
+      );
+      const dotEl = this.overlay.querySelector<SVGCircleElement>(
+        `circle.bracket-marker-dot[data-dot-order-id="${place.orderId}"]`,
+      );
+      if (conn) {
+        if (linkEl) {
+          linkEl.setAttribute('d', conn.d);
+          linkEl.removeAttribute('style');
+        }
+        if (dotEl) {
+          dotEl.setAttribute('cx', String(conn.cx));
+          dotEl.setAttribute('cy', String(conn.cy));
+          dotEl.removeAttribute('style');
+        }
+      } else {
+        linkEl?.setAttribute('style', 'display: none');
+        dotEl?.setAttribute('style', 'display: none');
+      }
+    }
+  }
+
+  private priceScaleSpan(price: number): number | null {
+    const tickStep = this.tick > 0 ? this.tick : 1;
+    const y0 = this.yOf(price);
+    const y1 = this.yOf(price + tickStep);
+    return y0 !== null && y1 !== null ? y1 - y0 : null;
+  }
+
+  /**
+   * Re-anchor an active order drag onto the current price scale whenever a bar update,
+   * refresh, resize, or zoom changes where `currentPrice` sits in pixels, preventing a price
+   * jump on the next pointer move without losing sub-tick precision during steady drags.
+   */
+  private reanchorOrderDrag(): boolean {
+    const drag = this.orderDrag;
+    if (!drag) return false;
+    const nextLineY = this.yOf(drag.currentPrice);
+    const nextSpan = this.priceScaleSpan(drag.currentPrice);
+    if (nextLineY === null) {
+      if (drag.startLineY === null && drag.lastLineY === null && drag.lastScaleSpan === null) {
+        return false;
+      }
+      drag.startLineY = null;
+      drag.startPointerY = drag.lastPointerY;
+      drag.lastLineY = null;
+      drag.lastScaleSpan = null;
+      return true;
+    }
+    const movedLine = drag.lastLineY === null || Math.abs(nextLineY - drag.lastLineY) > 1e-6;
+    const zoomedScale =
+      (drag.lastScaleSpan === null) !== (nextSpan === null) ||
+      (drag.lastScaleSpan !== null &&
+        nextSpan !== null &&
+        Math.abs(nextSpan - drag.lastScaleSpan) > 1e-6);
+    if (!movedLine && !zoomedScale) return false;
+    drag.startLineY = nextLineY;
+    drag.startPointerY = drag.lastPointerY;
+    drag.lastLineY = nextLineY;
+    drag.lastScaleSpan = nextSpan;
+    return true;
+  }
+
+  private syncOrderDragScale(): void {
+    if (this.reanchorOrderDrag()) this.syncOrderOverlayInPlace();
+  }
+
+  private hasNewerPendingSubmit(orderId: number, submitSeq: number): boolean {
+    const pending = this.orderPendingSubmits.get(orderId);
+    if (!pending) return false;
+    for (const seq of pending) {
+      if (seq > submitSeq) return true;
+    }
+    return false;
+  }
+
+  private finishOrderSubmit(orderId: number, submitSeq: number): void {
+    const pending = this.orderPendingSubmits.get(orderId);
+    if (!pending) return;
+    pending.delete(submitSeq);
+    if (pending.size === 0) this.orderPendingSubmits.delete(orderId);
+  }
+
+  private syncOrderOverlayInPlace(): void {
+    for (const node of Array.from(
+      this.overlay.querySelectorAll(
+        'g.bracket-marker[data-order-id], rect.order-handle[data-order-id], path.bracket-marker-link[data-link-order-id], circle.bracket-marker-dot[data-dot-order-id]',
+      ),
+    )) {
+      const raw =
+        node.getAttribute('data-order-id') ??
+        node.getAttribute('data-link-order-id') ??
+        node.getAttribute('data-dot-order-id');
+      const id = raw === null ? NaN : Number(raw);
+      if (!this.orderLineById.has(id)) node.remove();
+    }
+    this.syncBracketMarkersInPlace();
+    for (const spec of this.orderLineSpecs) {
+      if (spec.orderId === undefined) continue;
+      if (spec.role === 'stop-loss' || spec.role === 'take-profit') continue;
+      const handle = this.overlay.querySelector<SVGRectElement>(
+        `rect.order-handle[data-order-id="${spec.orderId}"]`,
+      );
+      if (!handle) continue;
+      const y = this.yOf(spec.price);
+      if (y !== null) {
+        const height = Number(handle.getAttribute('height') ?? 10);
+        handle.setAttribute('y', String(y - height / 2));
+      }
+    }
   }
 
   private arrowHead(x: number, y: number, angle: number, color: string): SVGPathElement {
@@ -1338,21 +1771,29 @@ export class PriceChart {
   private startOrderDrag(ev: PointerEvent, orderId: number): void {
     ev.stopPropagation();
     ev.preventDefault();
+    if (this.orderDrag) {
+      const prev = this.orderDrag;
+      prev.abort();
+      const revertPrice = this.orderServerPrice.get(prev.orderId) ?? prev.serverPrice;
+      prev.priceLine.applyOptions({ price: revertPrice });
+      prev.spec.price = revertPrice;
+      this.syncOrderOverlayInPlace();
+    }
     const priceLine = this.orderLineById.get(orderId);
     const handler = this.orderDragHandler;
     if (!priceLine || !handler) return;
     const spec = this.orderLineSpecs.find((l) => l.orderId === orderId);
     if (!spec) return;
     const startPrice = spec.price;
+    const serverPrice = this.orderServerPrice.get(orderId) ?? startPrice;
+    const startRect = this.overlay.getBoundingClientRect();
+    const startPointerY = ev.clientY - startRect.top;
+    const startLineY = this.yOf(startPrice);
+    const startScaleSpan = this.priceScaleSpan(startPrice);
     const handle = this.overlay.querySelector(
       `rect[data-order-id="${orderId}"]`,
     ) as SVGRectElement | null;
-    const label = this.overlay.querySelector(
-      `g[data-order-id="${orderId}"] text`,
-    ) as SVGTextElement | null;
-    this.orderDrag = { orderId, startPrice, priceLine, handle, label };
     this.overlay.classList.add('dragging');
-    let moved = false;
     let settled = false;
     const capTarget = ev.currentTarget instanceof Element ? ev.currentTarget : handle;
     const detach = () => {
@@ -1361,24 +1802,59 @@ export class PriceChart {
       window.removeEventListener('pointercancel', cancel);
       capTarget?.removeEventListener('lostpointercapture', cancel);
     };
-    const move = (e: PointerEvent) => {
-      const rect = this.overlay.getBoundingClientRect();
-      const p = this.priceAt(e.clientY - rect.top);
-      const drag = this.orderDrag;
-      if (p === null || !drag) return;
-      moved = true;
-      spec.price = p;
-      drag.priceLine.applyOptions({ price: p });
-      const y = this.yOf(p);
-      if (y === null) return;
-      if (drag.handle) {
-        const height = Number(drag.handle.getAttribute('height') ?? 10);
-        drag.handle.setAttribute('y', String(y - height / 2));
+    const abort = () => {
+      if (settled) return;
+      settled = true;
+      detach();
+      try {
+        if (capTarget?.hasPointerCapture?.(ev.pointerId))
+          capTarget.releasePointerCapture(ev.pointerId);
+      } catch {
+        /* capture release is best-effort */
       }
-      if (drag.label) {
-        drag.label.setAttribute('y', String(y));
-        if (spec.role === 'stop-loss' || spec.role === 'take-profit') {
-          drag.label.textContent = bracketMarkerLabel(spec.role, p, spec.reference ?? p, this.tick);
+      this.overlay.classList.remove('dragging');
+      if (this.orderDrag?.abort === abort) this.orderDrag = null;
+    };
+    this.orderDrag = {
+      orderId,
+      startPrice,
+      serverPrice,
+      currentPrice: startPrice,
+      moved: false,
+      startPointerY,
+      lastPointerY: startPointerY,
+      startLineY,
+      lastLineY: startLineY,
+      lastScaleSpan: startScaleSpan,
+      spec,
+      priceLine,
+      handle,
+      abort,
+    };
+    const move = (e: PointerEvent) => {
+      const drag = this.orderDrag;
+      if (!drag || drag.abort !== abort) return;
+      // Re-anchor if the price scale shifted or zoomed since the last move (e.g. live bar auto-scale).
+      this.reanchorOrderDrag();
+      const rect = this.overlay.getBoundingClientRect();
+      const pointerY = e.clientY - rect.top;
+      const targetY = orderDragLineY(pointerY, drag.startPointerY, drag.startLineY);
+      const p = this.priceAt(targetY);
+      if (p === null) return;
+      drag.lastPointerY = pointerY;
+      if (p !== drag.startPrice) drag.moved = true;
+      drag.currentPrice = p;
+      drag.lastLineY = this.yOf(p);
+      drag.lastScaleSpan = this.priceScaleSpan(p);
+      drag.spec.price = p;
+      drag.priceLine.applyOptions({ price: p });
+      if (drag.spec.role === 'stop-loss' || drag.spec.role === 'take-profit') {
+        this.syncBracketMarkersInPlace();
+      } else if (drag.handle) {
+        const y = this.yOf(p);
+        if (y !== null) {
+          const height = Number(drag.handle.getAttribute('height') ?? 10);
+          drag.handle.setAttribute('y', String(y - height / 2));
         }
       }
     };
@@ -1388,10 +1864,11 @@ export class PriceChart {
       detach();
       this.overlay.classList.remove('dragging');
       const drag = this.orderDrag;
-      this.orderDrag = null;
-      if (drag) {
-        drag.priceLine.applyOptions({ price: drag.startPrice });
-        spec.price = drag.startPrice;
+      if (drag && drag.abort === abort) {
+        this.orderDrag = null;
+        const revertPrice = this.orderServerPrice.get(drag.orderId) ?? drag.serverPrice;
+        drag.priceLine.applyOptions({ price: revertPrice });
+        drag.spec.price = revertPrice;
       }
       this.overlaySig = '';
       this.renderOverlay();
@@ -1402,21 +1879,82 @@ export class PriceChart {
       detach();
       this.overlay.classList.remove('dragging');
       const drag = this.orderDrag;
+      if (!drag || drag.abort !== abort) return;
       this.orderDrag = null;
-      if (!drag || !moved) {
+      const authoritativeServerPrice = this.orderServerPrice.get(drag.orderId) ?? drag.serverPrice;
+      if (!drag.moved || drag.currentPrice === authoritativeServerPrice) {
+        drag.priceLine.applyOptions({ price: authoritativeServerPrice });
+        drag.spec.price = authoritativeServerPrice;
         this.overlaySig = '';
         this.renderOverlay();
         return;
       }
-      try {
-        await handler(drag.orderId, spec.price);
-      } catch {
-        // The caller shows the error. Snap the line back to the last accepted price.
-        drag.priceLine.applyOptions({ price: drag.startPrice });
-        spec.price = drag.startPrice;
+      const seqAtSubmit = this.priceLinesSeq;
+      const submitSeq = ++this.orderSubmitSeq;
+      let pendingSet = this.orderPendingSubmits.get(drag.orderId);
+      if (!pendingSet) {
+        pendingSet = new Set<number>();
+        this.orderPendingSubmits.set(drag.orderId, pendingSet);
       }
-      this.overlaySig = '';
-      this.renderOverlay();
+      pendingSet.add(submitSeq);
+      const currentDrag = () => this.orderDrag;
+      try {
+        await handler(drag.orderId, drag.currentPrice);
+        this.finishOrderSubmit(drag.orderId, submitSeq);
+        if (
+          this.priceLinesSeq === seqAtSubmit &&
+          submitSeq > (this.orderAcceptedSubmit.get(drag.orderId) ?? 0)
+        ) {
+          this.orderAcceptedSubmit.set(drag.orderId, submitSeq);
+          this.orderServerPrice.set(drag.orderId, drag.currentPrice);
+          const active = currentDrag();
+          if (active && active.orderId === drag.orderId) {
+            active.serverPrice = drag.currentPrice;
+          } else if (!this.hasNewerPendingSubmit(drag.orderId, submitSeq)) {
+            drag.priceLine.applyOptions({ price: drag.currentPrice });
+            drag.spec.price = drag.currentPrice;
+          }
+        }
+      } catch {
+        this.finishOrderSubmit(drag.orderId, submitSeq);
+        // The caller shows the error. Roll back only if no newer setPriceLines replaced the lines
+        // and no newer submission for this order is pending or already accepted.
+        if (
+          this.priceLinesSeq === seqAtSubmit &&
+          !this.hasNewerPendingSubmit(drag.orderId, submitSeq) &&
+          (this.orderAcceptedSubmit.get(drag.orderId) ?? 0) < submitSeq
+        ) {
+          const rollbackPrice = this.orderServerPrice.get(drag.orderId) ?? drag.serverPrice;
+          const active = currentDrag();
+          if (active && active.orderId === drag.orderId) {
+            active.serverPrice = rollbackPrice;
+            if (!active.moved) {
+              // The user regrabbed this order at the rejected optimistic price without moving it:
+              // restore line, spec, and drag anchor immediately to the true server price.
+              active.startPrice = rollbackPrice;
+              active.currentPrice = rollbackPrice;
+              active.spec.price = rollbackPrice;
+              active.priceLine.applyOptions({ price: rollbackPrice });
+              const nextLineY = this.yOf(rollbackPrice);
+              active.startLineY = nextLineY;
+              active.startPointerY = active.lastPointerY;
+              active.lastLineY = nextLineY;
+              active.lastScaleSpan = this.priceScaleSpan(rollbackPrice);
+            }
+          } else {
+            drag.priceLine.applyOptions({ price: rollbackPrice });
+            drag.spec.price = rollbackPrice;
+          }
+        }
+      }
+      if (this.priceLinesSeq === seqAtSubmit) {
+        if (currentDrag()) {
+          this.syncOrderOverlayInPlace();
+        } else {
+          this.overlaySig = '';
+          this.renderOverlay();
+        }
+      }
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
@@ -1703,6 +2241,7 @@ export class PriceChart {
     const scale = this.chart.priceScale('right');
     const next = !scale.options().autoScale;
     scale.setAutoScale(next);
+    this.syncOrderDragScale();
     return next;
   }
 
@@ -1711,11 +2250,13 @@ export class PriceChart {
       autoScale: true,
       scaleMargins: { top: 0.08, bottom: 0.22 },
     });
+    this.syncOrderDragScale();
   }
 
   resetTimeScale(): void {
     this.chart.timeScale().applyOptions({ rightOffset: 8, barSpacing: 6 });
     this.scrollToEnd();
+    this.syncOrderDragScale();
   }
 
   private coarsePointer(): boolean {
@@ -1725,14 +2266,11 @@ export class PriceChart {
   private bracketMarker(
     spec: PriceLineSpec,
     orderId: number,
-    y: number,
-    plotW: number,
+    labelText: string,
+    place: BracketMarkerPlacement,
     coarse: boolean,
   ): SVGGElement {
     const role = spec.role === 'take-profit' ? 'take-profit' : 'stop-loss';
-    const size = bracketMarkerSize(coarse);
-    const x = Math.max(4, plotW - size.w - 22);
-    const top = Math.max(2, y - size.h / 2);
     const g = svg('g', {
       class: 'bracket-marker',
       'data-testid': role === 'stop-loss' ? 'bracket-stop' : 'bracket-target',
@@ -1742,27 +2280,29 @@ export class PriceChart {
     g.setAttribute('role', 'slider');
     g.setAttribute('aria-orientation', 'vertical');
     g.setAttribute('aria-label', t(role === 'stop-loss' ? 'pr.dragStop' : 'pr.dragTarget'));
+    const tip = svg('title', {});
+    const distPart = labelText.split(' ')[1];
+    tip.textContent = distPart ? `${spec.title} (${distPart})` : spec.title;
+    g.append(tip);
+
     const hit = svg('rect', {
-      x,
-      y: top,
-      width: size.w,
-      height: size.h,
-      rx: 6,
+      x: place.x,
+      y: place.top,
+      width: place.width,
+      height: place.height,
+      rx: 5,
       fill: spec.color,
-      stroke: this.theme.text,
-      'stroke-width': 1,
       class: 'bracket-marker-hit',
       'data-order-id': String(orderId),
     });
-    const reference = spec.reference ?? spec.price;
     const label = svg('text', {
-      x: x + size.w / 2,
-      y: top + size.h / 2,
+      x: place.x + place.width / 2,
+      y: place.centerY,
       'text-anchor': 'middle',
       'dominant-baseline': 'central',
-      'font-size': coarse ? 13 : 11,
+      'font-size': coarse ? 13 : 12,
     });
-    label.textContent = bracketMarkerLabel(role, spec.price, reference, this.tick);
+    label.textContent = labelText;
     g.append(hit, label);
     g.addEventListener('pointerdown', (ev) => {
       ev.preventDefault();
@@ -1775,14 +2315,19 @@ export class PriceChart {
   onClick(handler: (c: ChartClick) => void): void {
     // Native clicks (not the library's click events, which merge quick clicks into a
     // double-click): every click counts, a click that was really a pan (moved > 4 px) does not.
-    let down: { x: number; y: number } | null = null;
+    let down: { x: number; y: number; ignoreClick: boolean } | null = null;
     let freehandMoved = false;
     let stroke: number | null = null;
     // Capture phase: the chart library may stop these events from bubbling.
     this.container.addEventListener(
       'pointerdown',
       (e) => {
-        down = { x: e.clientX, y: e.clientY };
+        const ignoreClick = Boolean(
+          (e.target as Element | null)?.closest?.(
+            '.handle, .del, .position-body, .drawing-style-bar, .bracket-marker, .order-handle',
+          ),
+        );
+        down = { x: e.clientX, y: e.clientY, ignoreClick };
         if (!this.freehandMode) return;
         // The Draw palette lives inside the chart container: its buttons are not canvas.
         if ((e.target as Element).closest?.('.drawing-palette, .drawing-style-bar')) return;
@@ -1831,7 +2376,8 @@ export class PriceChart {
           return;
         }
         if (this.freehandMode) return;
-        if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+        if (!down || down.ignoreClick || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4)
+          return;
         if (
           (e.target as Element).closest?.(
             '.handle, .del, .position-body, .drawing-style-bar, .bracket-marker, .order-handle',
@@ -2396,24 +2942,32 @@ export class PriceChart {
     );
     if (!range) return false;
     this.chart.timeScale().setVisibleLogicalRange(range);
+    this.syncOrderDragScale();
     return true;
   }
 
   scrollToEnd(): void {
     this.chart.timeScale().scrollToRealTime();
+    this.syncOrderDragScale();
   }
 
   fit(): void {
     this.chart.timeScale().fitContent();
+    this.syncOrderDragScale();
   }
 
   showRecent(bars: number): void {
     const n = this.candles.data().length;
     if (n === 0) return;
     this.chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - bars), to: n + 5 });
+    this.syncOrderDragScale();
   }
 
   destroy(): void {
+    this.priceLinesSeq += 1;
+    this.orderPendingSubmits.clear();
+    this.orderAcceptedSubmit.clear();
+    this.orderDrag?.abort();
     this.clearBarContextHold();
     cancelAnimationFrame(this.raf);
     this.raf = 0;
