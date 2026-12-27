@@ -221,6 +221,7 @@ test('blind practice hides the period, symbol and preview until revealed', async
   await page.getByTestId('btn-reveal').click();
   await expect(page.getByTestId('reveal-banner')).toContainText(symbol);
   await expect(page.getByTestId('reveal-banner')).toContainText(/20\d\d-\d\d-\d\d/);
+  await expect(page.getByTestId('btn-jump')).toBeVisible();
   await page.getByTestId('tab-export').click();
   await expect(page.getByTestId('export-session.json')).toBeVisible();
   await expect(page.getByTestId('export-blind-note')).toHaveCount(0);

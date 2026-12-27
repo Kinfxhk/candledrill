@@ -614,6 +614,8 @@ export class PracticeView {
       reveal,
       revealBanner,
       jumpLabel,
+      jumpGroup,
+      jumpSep,
       link,
       back,
       barBack,
@@ -2949,6 +2951,8 @@ export class PracticeView {
     }
     if (this.els.jumpLabel) this.els.jumpLabel.hidden = this.blindHidden;
     if (this.els.jumpBtn) this.els.jumpBtn.hidden = this.blindHidden;
+    if (this.els.jumpGroup) this.els.jumpGroup.hidden = this.blindHidden;
+    if (this.els.jumpSep) this.els.jumpSep.hidden = this.blindHidden;
     const ji = this.els.jumpInput as HTMLInputElement | undefined;
     // Leave a focused field alone so a past time can be submitted as "replay from here".
     if (

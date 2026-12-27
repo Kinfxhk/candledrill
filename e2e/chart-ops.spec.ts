@@ -158,5 +158,61 @@ test('playback, replay from a bar, and stop drag', async ({ page }) => {
   await page.mouse.up();
   await expect.poll(stopPrice).toBeLessThan(before);
 
+  // Tight bracket: collision-shifted TP/SL pills must not overlap, must not jump on grab,
+  // and must keep pointer capture across animation frames.
+  const snap = await sessionState(page);
+  const tick = snap.session.settings.tickSize as number;
+  const lastClose = snap.state.trading.lastClose as number;
+  const slOrder = snap.state.trading.orders.find(
+    (o: { id: number; role: string; status: string }) =>
+      o.role === 'stop-loss' && o.status === 'working',
+  );
+  const tpOrder = snap.state.trading.orders.find(
+    (o: { id: number; role: string; status: string }) =>
+      o.role === 'take-profit' && o.status === 'working',
+  );
+  await page.getByTestId('tab-orders').click();
+  await page.getByTestId(`modify-${slOrder.id}`).click();
+  await page.getByTestId('modify-price').fill(String(lastClose - 2 * tick));
+  await page.getByTestId('modify-submit').click();
+  await page.getByTestId(`modify-${tpOrder.id}`).click();
+  await page.getByTestId('modify-price').fill(String(lastClose + 2 * tick));
+  await page.getByTestId('modify-submit').click();
+
+  const tpMarker = page.getByTestId('bracket-target');
+  const slMarker = page.getByTestId('bracket-stop');
+  await expect(tpMarker).toContainText('TP +2t');
+  await expect(slMarker).toContainText('SL -2t');
+  const tpBox = (await tpMarker.boundingBox())!;
+  const slBox = (await slMarker.boundingBox())!;
+  expect(tpBox.y + tpBox.height).toBeLessThanOrEqual(slBox.y);
+
+  const targetPrice = async () => {
+    const view = await sessionState(page);
+    const order = view.state.trading.orders.find(
+      (o: { role: string; status: string; price: number | null }) =>
+        o.role === 'take-profit' && o.status === 'working',
+    );
+    return order?.price as number;
+  };
+  const tpBefore = await targetPrice();
+  // Grab near the top edge of the upward-shifted TP pill, hold across rAF frames, release without delta.
+  await page.mouse.move(tpBox.x + tpBox.width / 2, tpBox.y + 3);
+  await page.mouse.down();
+  await page.waitForTimeout(50);
+  await page.mouse.move(tpBox.x + tpBox.width / 2, tpBox.y + 3);
+  await page.mouse.up();
+  expect(await targetPrice()).toBe(tpBefore);
+
+  const slBefore = await stopPrice();
+  await page.mouse.move(slBox.x + slBox.width / 2, slBox.y + slBox.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(60);
+  await page.mouse.move(slBox.x + slBox.width / 2, slBox.y + slBox.height / 2 + 50, {
+    steps: 8,
+  });
+  await page.mouse.up();
+  await expect.poll(stopPrice).toBeLessThan(slBefore);
+
   expect(errors, errors.join('\n')).toEqual([]);
 });

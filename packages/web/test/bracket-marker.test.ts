@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { describe, expect, it } from 'vitest';
-import { bracketMarkerLabel, bracketMarkerSize, layoutBracketMarkers } from '../src/chart.js';
+import {
+  bracketConnectorPath,
+  bracketMarkerLabel,
+  bracketMarkerSize,
+  layoutBracketMarkers,
+  orderDragLineY,
+} from '../src/chart.js';
 
 describe('bracket markers', () => {
   it('labels the tick distance from the last close', () => {
@@ -78,5 +84,36 @@ describe('bracket markers', () => {
     expect(placed[1]!.staggered).toBe(true);
     // Bounding boxes do not intersect horizontally.
     expect(placed[1]!.x + placed[1]!.width).toBeLessThanOrEqual(placed[0]!.x);
+  });
+
+  it('preserves grab offset when dragging a collision-shifted or clamped bracket pill', () => {
+    // Tight bracket: TP line is at Y=305, but collision avoidance shifted TP pill up to Y=291,
+    // and user grabbed near the top of the TP pill at Y=283.
+    // Zero movement keeps the order line at Y=305 (no initial price jump).
+    expect(orderDragLineY(283, 283, 305)).toBe(305);
+    // Dragging DOWN by 4px moves the target price line DOWN by 4px (305 -> 309), not up to 287.
+    expect(orderDragLineY(287, 283, 305)).toBe(309);
+    // Dragging UP by 12px moves the target price line UP by 12px (305 -> 293).
+    expect(orderDragLineY(271, 283, 305)).toBe(293);
+    // Fallback when startLineY is unavailable.
+    expect(orderDragLineY(250, 240, null)).toBe(250);
+  });
+
+  it('emits connector geometry only when a marker is shifted or staggered off its price line', () => {
+    const [centered, shifted] = layoutBracketMarkers(
+      [
+        { orderId: 1, role: 'take-profit', lineY: 120, width: 72, height: 28 },
+        { orderId: 2, role: 'stop-loss', lineY: 595, width: 72, height: 28 },
+      ],
+      800,
+      600,
+      false,
+    );
+    expect(bracketConnectorPath(centered!, 800)).toBeNull();
+    // Bottom-clamped SL at Y=595 has centerY=580 (shifted 15px off its line).
+    const conn = bracketConnectorPath(shifted!, 800);
+    expect(conn).not.toBeNull();
+    expect(conn!.cy).toBe(595);
+    expect(conn!.cx).toBe(797);
   });
 });
