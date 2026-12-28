@@ -202,6 +202,58 @@ describe('evaluateProfile', () => {
     expect(rule(r, 'maxTradesPerDay')).toMatchObject({ state: 'fail', value: 2 });
   });
 
+  it('losing streak resets on non-negative net P&L and report-only rules never block new entries', () => {
+    // Trade 1: -50 (loss 1); Trade 2: 0 (breakeven resets streak); Trade 3: -50 (loss 1);
+    // Trade 4: +50 (win resets streak); Trade 5: still open at loss (excluded from losing streak).
+    const profile = P({ maxConsecutiveLosses: 1, maxTradesPerDay: 2 });
+    const settings = { ...BASE, ...profileToSettings(profile) };
+    const steps: Array<[number, number, number, ('buy' | 'sell')?]> = [
+      [0, 0, 100, 'buy'],
+      [0, 1, 100],
+      [0, 2, 99, 'sell'], // closed loss (-50)
+      [0, 3, 99, 'buy'],
+      [0, 4, 99],
+      [0, 5, 99, 'sell'], // closed breakeven (0) -> resets streak
+      [0, 6, 99, 'buy'],
+      [0, 7, 99],
+      [0, 8, 98, 'sell'], // closed loss (-50)
+      [0, 9, 98, 'buy'],
+      [0, 10, 98],
+      [0, 11, 99, 'sell'], // closed win (+50) -> resets streak
+      [0, 12, 99, 'buy'],
+      [0, 13, 99],
+      [0, 14, 95], // open trade with unrealized loss
+      [0, 15, 95], // trailing bar so session remains active
+    ];
+    const bars = steps.map(([d, m, c]) => bar(d, m, c));
+    let state = createSession(bars, settings, bars[0]!.time);
+    for (let i = 0; i < steps.length - 2; i++) {
+      const act = steps[i]![3];
+      if (act)
+        state = sessionPlaceOrder(bars, settings, state, { side: act, type: 'market', qty: 1 });
+      state = stepSession(bars, settings, state, 1).state;
+    }
+
+    expect(state.status).toBe('active');
+    expect(state.trading.trades).toHaveLength(4);
+    expect(state.trading.openTrade).not.toBeNull();
+
+    const r = evaluateProfile(profile, settings, state, CLOCK, bars[state.cursor]!.time);
+    // Losing streak only counts closed net-losing trades; breakeven/win reset it and open loss is excluded.
+    expect(rule(r, 'maxConsecutiveLosses')).toMatchObject({ state: 'pass', value: 1, limit: 1 });
+    // Trades per day counts by open date including the still-open 5th trade, without blocking entries.
+    expect(rule(r, 'maxTradesPerDay')).toMatchObject({ state: 'fail', value: 5, limit: 2 });
+    expect(r.overall).toBe('fail');
+
+    // Even after maxTradesPerDay fails in the report, placing another order is still accepted by the engine.
+    const nextOrder = sessionPlaceOrder(bars, settings, state, {
+      side: 'buy',
+      type: 'market',
+      qty: 1,
+    });
+    expect(nextOrder.trading.orders.length).toBeGreaterThan(state.trading.orders.length);
+  });
+
   it('flat-by time and no overnight', () => {
     const run = play([
       [0, 0, 100, 'buy'], // 09:00
