@@ -111,17 +111,18 @@ npm start
 
 在資料庫頁 **規則檔** 卡建立你自己的規則。CandleDrill **不附任何公司的範本**，請以該公司現行官方文件核對。可匯出／匯入 JSON 分享。
 
-| 規則                                   | 說明                                                 |
-| -------------------------------------- | ---------------------------------------------------- |
-| 帳戶金額、盈利目標                     | 填入練習表單的起始資金與目標                         |
-| 每日虧損上限                           | 由成交引擎執行（觸發即平倉並停止落單）               |
-| 最大虧損＋回撤計算方式                 | `eod`／`intraday`／`close`／`static`，由成交引擎執行 |
-| 一致性                                 | 單日最高盈利不可超過總盈利的某個百分比               |
-| 最少／最多交易日、盈利日數（每日至少） | 按成交與已平倉交易計算                               |
-| 最多合約數、須於某時間前平倉、不可隔夜 | 按持倉期間計算，記錄違反時間                         |
-| 每日最多交易、最多連續虧損             | 按已平倉交易計算                                     |
+| 規則                                   | 說明                                                                                     |
+| -------------------------------------- | ---------------------------------------------------------------------------------------- |
+| 帳戶金額、盈利目標                     | 填入練習表單的起始資金與目標                                                             |
+| 每日虧損上限                           | 由成交引擎執行（觸發即平倉並停止落單）                                                   |
+| 最大虧損＋回撤計算方式                 | `eod`／`intraday`／`close`／`static`，由成交引擎執行                                     |
+| 一致性                                 | 單日最高盈利不可超過總盈利的某個百分比                                                   |
+| 最少／最多交易日、盈利日數（每日至少） | 按成交與已平倉交易計算                                                                   |
+| 最多合約數、須於某時間前平倉、不可隔夜 | 按持倉期間計算，記錄違反時間                                                             |
+| 每日最多交易                           | 按開倉交易日計算（包含目前仍持倉的一筆）；僅於規則檢查報告評估，不會強制阻止新落單       |
+| 最多連續虧損                           | 按已平倉淨虧損交易計算（非負淨盈虧會重設連敗）；僅於規則檢查報告評估，不會強制阻止新落單 |
 
-開新練習時選擇規則檔，表單會自動填入。練習中每日虧損、目標與追蹤回撤在圖表上方的細條；完整 **規則檢查**（已達成／未觸及／未達成／已違反，及違反時間）在底部分頁，練習時不再佔右欄大卡。規則檔仍在資料庫頁編輯。評估規則只讀已揭示的成交與交易，**不改變成交**；獨立的 Python 驗證程式會重新計算每條規則。
+開新練習時選擇規則檔，表單會自動填入。練習中每日虧損、目標與追蹤回撤在圖表上方的細條；完整 **規則檢查**（已達成／未觸及／未達成／已違反，及違反時間）在底部分頁，練習時不再佔右欄大卡。規則檔仍在資料庫頁編輯。評估規則只讀已揭示的成交、持倉與交易，**不改變成交，亦不會強制阻止新開倉**；獨立的 Python 驗證程式會重新計算每條規則。
 
 ![規則檢查：每條規則的狀態與進度（底部分頁）](docs/shot-rules.png)
 
@@ -358,17 +359,18 @@ Floating **Draw** palette: horizontal, trend, **ray**, **vertical line**, **para
 
 Create rules on the Library's **Rule profiles** card. CandleDrill **ships no firm presets**; check your rules against the firm's current official documents. Export / import as JSON.
 
-| Rule                                                    | Notes                                                                |
-| ------------------------------------------------------- | -------------------------------------------------------------------- |
-| Account size, profit target                             | Fill the session's starting balance and target                       |
-| Daily loss limit                                        | Enforced by the fill engine (flatten and stop trading on breach)     |
-| Max loss + drawdown mode                                | `eod` / `intraday` / `close` / `static`, enforced by the fill engine |
-| Consistency                                             | Best day may not exceed a share of total profit                      |
-| Min / max trading days, profitable days (each at least) | From fills and closed trades                                         |
-| Max contracts, flat by a time, no overnight             | From the open position over time, with the time of a break           |
-| Max trades per day, max losing streak                   | From closed trades                                                   |
+| Rule                                                    | Notes                                                                                                                                          |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Account size, profit target                             | Fill the session's starting balance and target                                                                                                 |
+| Daily loss limit                                        | Enforced by the fill engine (flatten and stop trading on breach)                                                                               |
+| Max loss + drawdown mode                                | `eod` / `intraday` / `close` / `static`, enforced by the fill engine                                                                           |
+| Consistency                                             | Best day may not exceed a share of total profit                                                                                                |
+| Min / max trading days, profitable days (each at least) | From fills and closed trades                                                                                                                   |
+| Max contracts, flat by a time, no overnight             | From the open position over time, with the time of a break                                                                                     |
+| Max trades per day                                      | Counted by trade open date, including a currently open position; report-only in Rule check (does not block new order entries)                  |
+| Max losing streak                                       | Counted across closed net-losing trades (non-negative net P&L resets the streak); report-only in Rule check (does not block new order entries) |
 
-Pick a profile when you start a session and the form fills in. During practice, daily loss, target, and trailing sit on a thin strip above the chart. The full **Rule check** (met / within limit / not yet / broken, with when) is a bottom tab, not a side card. Edit profiles on the Library card. Evaluation rules read revealed fills and trades only and **never change fills**; an independent Python oracle recomputes every rule.
+Pick a profile when you start a session and the form fills in. During practice, daily loss, target, and trailing sit on a thin strip above the chart. The full **Rule check** (met / within limit / not yet / broken, with when) is a bottom tab, not a side card. Edit profiles on the Library card. Evaluation rules read revealed fills, open positions, and closed trades only and **never change fills or forcibly block new order entries**; an independent Python oracle recomputes every rule.
 
 ### Review
 
