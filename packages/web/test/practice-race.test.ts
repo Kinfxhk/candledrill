@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BarAggregator,
   createSession,
+  stepSession,
   type Bar,
   type OpenTrade,
   type Order,
@@ -79,6 +80,9 @@ const stepped = (v: typeof a) => ({
 type ViewInternals = {
   build(): void;
   resetCharts(): void;
+  toggleSplit(): void;
+  indicatorPanels: { close(): void }[];
+  decorate(): void;
   state: SessionViewDto['state'] | undefined;
   meta: SessionViewDto['session'] | undefined;
   bars: Bar[];
@@ -152,6 +156,57 @@ afterEach(() => {
 });
 
 describe('practice request ownership', () => {
+  it('keeps the previous bar available inside a multi-bar step with more data ahead', async () => {
+    const bars = Array.from({ length: 12 }, (_, i) => bar(a.cursorTime + i * 60));
+    const result = stepSession(bars, settings, a.state, 10);
+    vi.spyOn(sessionsApi, 'step').mockResolvedValue({
+      ...a,
+      ...result,
+      cursorTime: bars[10]!.time,
+    });
+    const restore = vi.spyOn(sessionsApi, 'restoreState').mockImplementation(async (_, state) => ({
+      ...a,
+      state,
+      bars: bars.slice(0, state.cursor + 1),
+      cursorTime: bars[state.cursor]!.time,
+    }));
+    const view = new PracticeView();
+    await view.open(1);
+    await view.step(10);
+    await view.stepBackBar();
+    expect(restore).toHaveBeenCalledWith(1, stepSession(bars, settings, a.state, 9).state);
+    expect(internals(view).state?.cursor).toBe(9);
+    view.close();
+  });
+
+  it('does not move an old undo snapshot into a new session when a restore returns', async () => {
+    const old = deferred<typeof a>();
+    vi.spyOn(sessionsApi, 'restoreState').mockReturnValueOnce(old.promise);
+    const view = new PracticeView();
+    await view.open(1);
+    internals(view).undo.push(a.state);
+    const rewind = view.rewind();
+    await view.open(2);
+    old.resolve(a);
+    await rewind;
+    expect(internals(view).undo).toEqual([]);
+    view.close();
+  });
+
+  it('stops the play timer at end of data when review retains the rule outcome', async () => {
+    vi.useFakeTimers();
+    const view = new PracticeView();
+    await view.open(1);
+    const state = { ...a.state, status: 'passed' as const };
+    internals(view).applyView({ ...a, state });
+    const step = vi.spyOn(sessionsApi, 'step').mockResolvedValue({ ...a, state, revealed: [] });
+    view.play();
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(step).toHaveBeenCalledTimes(1);
+    expect(internals(view).playing).toBe(false);
+    view.close();
+  });
+
   it('ignores an old step and its finally while the new session is stepping', async () => {
     const old = deferred<ReturnType<typeof stepped>>();
     const current = deferred<ReturnType<typeof stepped>>();
@@ -315,6 +370,79 @@ function formingStep(marker: number) {
 }
 
 describe('forming paint does not overwrite newer session state', () => {
+  it.each(['missing bar', 'failed restore'])('finishes the candle on a %s', async (reason) => {
+    vi.useFakeTimers();
+    vi.spyOn(sessionsApi, 'step').mockResolvedValue(formingStep(0));
+    const view = new PracticeView();
+    await view.open(1);
+    const ui = internals(view);
+    const updateBar = vi.fn();
+    ui.panes.push({ chart: { updateBar, destroy: vi.fn() }, agg: new BarAggregator(60) });
+    await view.step(6);
+    if (reason === 'missing bar') {
+      ui.els.jumpInput = { value: '1970-01-01T00:00' };
+      await ui.jump();
+    } else {
+      vi.spyOn(sessionsApi, 'restoreState').mockRejectedValue(new Error('offline'));
+      await view.rewind();
+    }
+    await vi.runAllTimersAsync();
+    expect(updateBar).toHaveBeenCalledTimes(6);
+    view.close();
+  });
+
+  it('does not count pending paints twice after a timeframe change', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('requestAnimationFrame', () => 0);
+    vi.spyOn(sessionsApi, 'step').mockResolvedValue(formingStep(0));
+    const view = new PracticeView();
+    await view.open(1);
+    const ui = internals(view);
+    vi.spyOn(ui, 'decorate').mockImplementation(() => {});
+    const pane = {
+      tf: 60,
+      chart: {
+        updateBar: vi.fn(),
+        destroy: vi.fn(),
+        setBarSeconds: vi.fn(),
+        setIndicators: vi.fn(),
+        setBars: vi.fn(),
+        setDrawings: vi.fn(),
+      },
+      agg: new BarAggregator(60),
+    };
+    ui.panes.push(pane);
+    await view.step(6);
+    pane.tf = 900;
+    ui.resetPane(pane);
+    await vi.runAllTimersAsync();
+    expect(pane.agg.last?.volume).toBe(7);
+    view.close();
+  });
+
+  it('releases the second indicator panel when closing a split chart', async () => {
+    const view = new PracticeView();
+    await view.open(1);
+    const ui = internals(view);
+    const panel = { close: vi.fn() };
+    ui.indicatorPanels.push({ close: vi.fn() }, panel);
+    const pane = {
+      chart: { destroy: vi.fn(), updateBar: vi.fn() },
+      cell: { remove: vi.fn() },
+      agg: new BarAggregator(60),
+    };
+    ui.panes.push(pane, { ...pane });
+    ui.els = {
+      charts: { classList: { toggle: vi.fn() } },
+      link: {},
+      split: { closest: vi.fn(), setAttribute: vi.fn() },
+    };
+    ui.toggleSplit();
+    expect(panel.close).toHaveBeenCalledOnce();
+    expect(ui.indicatorPanels).toHaveLength(1);
+    view.close();
+  });
+
   it('keeps a cancel that lands while the forming candle is still painting', async () => {
     vi.useFakeTimers();
     const stepped = formingStep(0);
@@ -523,6 +651,77 @@ const openTradeFixture = (openTime: number): OpenTrade => ({
 });
 
 describe('live sim volume, auto-stop, and resetPane (P1-4)', () => {
+  it('does not deliver a late prefetch to a different session', async () => {
+    const old = deferred<{ bars: Bar[] }>();
+    vi.spyOn(api, 'barsFrom')
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ bars: [bar(1060)] });
+    const view = new PracticeView();
+    await view.open(2);
+    internals(view).setLiveSim(true);
+    const pending = internals(view).advanceLive(1);
+    await view.open(1);
+    internals(view).setLiveSim(true);
+    old.resolve({ bars: [bar(10_060), bar(10_120)] });
+    await pending;
+    await internals(view).advanceLive(1);
+    expect(internals(view).cursorTime).toBe(1060);
+    view.close();
+  });
+
+  it('does not start a live snapshot in the middle of a replay step', async () => {
+    const replay = deferred<ReturnType<typeof stepped>>();
+    vi.spyOn(sessionsApi, 'step').mockReturnValueOnce(replay.promise);
+    const view = new PracticeView();
+    await view.open(1);
+    const pending = view.step(1);
+    internals(view).setLiveSim(true);
+    replay.resolve(stepped(a));
+    await pending;
+    internals(view).setLiveSim(false);
+    expect(internals(view).state?.cursor).toBe(1);
+    expect(internals(view).cursorTime).toBe(a.cursorTime + 60);
+    view.close();
+  });
+
+  it('ignores a pending prefetch after exiting and restarting live sim', async () => {
+    const old = deferred<{ bars: Bar[] }>();
+    vi.spyOn(api, 'barsFrom')
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ bars: [bar(1060)] });
+    const view = new PracticeView();
+    await view.open(1);
+    internals(view).setLiveSim(true);
+    const pending = internals(view).advanceLive(2);
+    internals(view).setLiveSim(false);
+    internals(view).setLiveSim(true);
+    old.resolve({ bars: [bar(1060), bar(1120)] });
+    await pending;
+    expect(internals(view).sim?.idle).toBe(true);
+    expect(internals(view).cursorTime).toBe(a.cursorTime);
+    await internals(view).advanceLive(1);
+    expect(internals(view).cursorTime).toBe(1060);
+    view.close();
+  });
+
+  it('commits volume just once when two panes share a timeframe', async () => {
+    const view = new PracticeView();
+    await view.open(1);
+    const volumes: number[] = [];
+    for (let i = 0; i < 2; i++) {
+      internals(view).panes.push({
+        tf: 60,
+        agg: new BarAggregator(60),
+        chart: { updateBar: (b) => volumes.push(b.volume), destroy: vi.fn() },
+      });
+    }
+    vi.spyOn(api, 'barsFrom').mockResolvedValue({ bars: [bar(1060)] });
+    internals(view).setLiveSim(true);
+    await internals(view).advanceLive(24);
+    expect(volumes).toEqual([1, 1]);
+    view.close();
+  });
+
   it('does not double-count volume on a 24-tick bar and manageStop sees sim bar closes', async () => {
     vi.stubGlobal('requestAnimationFrame', () => 0);
     vi.stubGlobal('getComputedStyle', () => ({ getPropertyValue: () => '' }));
