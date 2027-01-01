@@ -17,6 +17,7 @@ import {
   emptyTrading,
   forceClose,
   modifyOrder,
+  money,
   placeOrder,
   clampFillPrice,
   type CostModel,
@@ -285,7 +286,7 @@ function applyTickRules(
   const eq = sessionEquity(settings, s);
   let status: SessionStatus | null = null;
   let reason: string | null = null;
-  if (settings.dailyLossLimit !== null && s.dayStartEquity - eq >= settings.dailyLossLimit) {
+  if (settings.dailyLossLimit !== null && money(s.dayStartEquity - eq) >= settings.dailyLossLimit) {
     status = 'breached';
     reason = `daily loss limit ${settings.dailyLossLimit}`;
   } else if (settings.trailingDrawdown !== null) {
@@ -299,7 +300,7 @@ function applyTickRules(
           : mode === 'intraday'
             ? s.intradayPeak
             : s.equityPeak;
-    if (peak - eq >= amount) {
+    if (money(peak - eq) >= amount) {
       status = 'breached';
       reason = `trailing drawdown ${amount}`;
     }

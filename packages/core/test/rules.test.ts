@@ -92,6 +92,50 @@ describe('practice rules', () => {
     expect(ruleStatus(settings, s).dailyLossUsed).toBeCloseTo(0.75);
   });
 
+  it.each(['daily', 'eod'] as const)(
+    'uses the previous practice close for the %s limit across an overnight gap',
+    (rule) => {
+      const settings = {
+        ...BASE,
+        practiceTimeframeSeconds: 60,
+        dailyLossLimit: rule === 'daily' ? 100 : null,
+        trailingDrawdown: rule === 'eod' ? 100 : null,
+        trailingDrawdownMode: 'eod' as const,
+      };
+      const bars = [
+        b(0, 0, 100),
+        b(0, 1, 100),
+        b(0, 1.5, 104),
+        b(1, 0, 103),
+        b(1, 0.5, 101),
+        b(1, 1, 101),
+      ];
+      const s = stepSession(bars, settings, start(bars, settings), 3).state;
+      expect(s.status).toBe('active'); // first candle of the new day is still forming
+      const closed = stepSession(bars, settings, s).state;
+      expect(closed.dayStartEquity).toBe(10_200);
+      expect(closed.eodPeak).toBe(10_200);
+      expect(closed.status).toBe('breached');
+      expect(closed.trading.realizedPnl).toBe(50);
+    },
+  );
+
+  it.each(['close', 'intraday'] as const)('enforces an exact decimal %s loss', (basis) => {
+    const settings = {
+      ...BASE,
+      tickSize: 0.01,
+      pointValue: 1,
+      dailyLossLimit: 0.05,
+      dailyLossBasis: basis,
+    };
+    const bars = [b(0, 0, 100), b(0, 1, 99.96, 100), b(0, 2, 99.95), b(0, 3, 100)];
+    const s = stepSession(bars, settings, start(bars, settings)).state;
+    expect(s.status).toBe('active');
+    const atLimit = stepSession(bars, settings, s).state;
+    expect(atLimit.status).toBe('breached');
+    expect(atLimit.trading.realizedPnl).toBe(-0.05);
+  });
+
   it('trailing drawdown follows the closing-equity high-water mark', () => {
     const settings = { ...BASE, trailingDrawdown: 120 };
     const bars = [b(0, 0, 100), b(0, 1, 100), b(0, 2, 104), b(0, 3, 102), b(0, 4, 101.5)];
@@ -236,4 +280,26 @@ describe('practice rules', () => {
     expect(s.status).toBe('breached');
     expect(s.trading.trades[0]!.exitPrice).toBe(101);
   });
+
+  it.each(['buy', 'sell'] as const)(
+    'checks the new intraday peak before an intrabar %s take-profit',
+    (side) => {
+      const settings = {
+        ...BASE,
+        trailingDrawdown: 150,
+        trailingDrawdownMode: 'intraday' as const,
+      };
+      const takeProfit = side === 'buy' ? 104 : 96;
+      const bars = [b(0, 0, 100), b(0, 1, 100), b(0, 2, takeProfit, 100), b(0, 3, 100)];
+      const s = sessionPlaceOrder(bars, settings, createSession(bars, settings, bars[1]!.time), {
+        side,
+        type: 'market',
+        qty: 1,
+        takeProfit,
+      });
+      const result = stepSession(bars, settings, s, 2).state;
+      expect(result.status).toBe('breached');
+      expect(result.trading.trades[0]).toMatchObject({ exitReason: 'rule', exitPrice: 100 });
+    },
+  );
 });

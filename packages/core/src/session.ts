@@ -14,6 +14,7 @@ import {
   emptyTrading,
   flattenAll,
   modifyOrder,
+  money,
   OrderError,
   placeOrder,
   processBar,
@@ -151,7 +152,7 @@ export function equityAtPrice(
     return settings.startingBalance + state.trading.realizedPnl;
   }
   const unrealized = (price - pos.avgPrice) * pos.qty * settings.pointValue;
-  return settings.startingBalance + state.trading.realizedPnl + unrealized;
+  return settings.startingBalance + state.trading.realizedPnl + money(unrealized);
 }
 
 /** Peak used by the trailing (or static) rule for the current mode. */
@@ -185,10 +186,10 @@ export function ruleStatus(settings: SessionSettings, state: SessionState): Rule
       : eq;
   return {
     dailyLossUsed: settings.dailyLossLimit
-      ? Math.max(0, state.dayStartEquity - dailyMark) / settings.dailyLossLimit
+      ? Math.max(0, money(state.dayStartEquity - dailyMark)) / settings.dailyLossLimit
       : null,
     trailingUsed: settings.trailingDrawdown
-      ? Math.max(0, peak - eq) / settings.trailingDrawdown
+      ? Math.max(0, money(peak - eq)) / settings.trailingDrawdown
       : null,
     targetProgress: settings.profitTarget
       ? Math.max(0, liquidationEquity(settings, state) - settings.startingBalance) /
@@ -269,10 +270,10 @@ function adverseMarkPrice(state: SessionState, bar: Bar): number {
   return pos.qty > 0 ? bar.low : bar.high;
 }
 
-function favourableMarkPrice(state: SessionState, bar: Bar): number {
+function intradayPeakAtBar(settings: SessionSettings, state: SessionState, bar: Bar): number {
   const pos = state.trading.position;
-  if (!pos || pos.qty === 0) return bar.close;
-  return pos.qty > 0 ? bar.high : bar.low;
+  const price = !pos ? bar.close : pos.qty > 0 ? bar.high : bar.low;
+  return Math.max(state.intradayPeak, equityAtPrice(settings, state, price));
 }
 
 function applyRules(settings: SessionSettings, s: SessionState, bar: Bar): SessionState {
@@ -286,12 +287,12 @@ function applyRules(settings: SessionSettings, s: SessionState, bar: Bar): Sessi
     if (dailyBasis === 'intraday') {
       const trigger = adverseMarkPrice(s, bar);
       const worst = equityAtPrice(settings, s, trigger);
-      if (s.dayStartEquity - worst >= settings.dailyLossLimit) {
+      if (money(s.dayStartEquity - worst) >= settings.dailyLossLimit) {
         status = 'breached';
         reason = `daily loss limit ${settings.dailyLossLimit}`;
         closePrice = trigger;
       }
-    } else if (s.dayStartEquity - eq >= settings.dailyLossLimit) {
+    } else if (money(s.dayStartEquity - eq) >= settings.dailyLossLimit) {
       status = 'breached';
       reason = `daily loss limit ${settings.dailyLossLimit}`;
     }
@@ -302,22 +303,12 @@ function applyRules(settings: SessionSettings, s: SessionState, bar: Bar): Sessi
     if (mode === 'intraday') {
       const trigger = adverseMarkPrice(s, bar);
       const worst = equityAtPrice(settings, s, trigger);
-      if (s.intradayPeak - worst >= amount) {
+      if (money(s.intradayPeak - worst) >= amount) {
         status = 'breached';
         reason = `trailing drawdown ${amount}`;
         closePrice = trigger;
       }
-    } else if (mode === 'static') {
-      if (settings.startingBalance - eq >= amount) {
-        status = 'breached';
-        reason = `trailing drawdown ${amount}`;
-      }
-    } else if (mode === 'eod') {
-      if (s.eodPeak - eq >= amount) {
-        status = 'breached';
-        reason = `trailing drawdown ${amount}`;
-      }
-    } else if (s.equityPeak - eq >= amount) {
+    } else if (money(trailingPeak(settings, s) - eq) >= amount) {
       status = 'breached';
       reason = `trailing drawdown ${amount}`;
     }
@@ -521,10 +512,15 @@ export interface StepResult {
   readonly revealed: Bar[];
 }
 
-function rollTradingDay(settings: SessionSettings, s: SessionState, time: number): SessionState {
+function rollTradingDay(
+  settings: SessionSettings,
+  s: SessionState,
+  time: number,
+  previousClose = s.trading.lastClose,
+): SessionState {
   const key = dayKeyOf(time, settings);
   if (key === s.dayKey) return s;
-  const prevCloseEq = sessionEquity(settings, s);
+  const prevCloseEq = equityAtPrice(settings, s, previousClose);
   return {
     ...s,
     dayKey: key,
@@ -543,14 +539,14 @@ function intradayWickBreaches(settings: SessionSettings, s: SessionState, bar: B
   if (
     settings.dailyLossLimit !== null &&
     (settings.dailyLossBasis ?? 'close') === 'intraday' &&
-    s.dayStartEquity - worst >= settings.dailyLossLimit
+    money(s.dayStartEquity - worst) >= settings.dailyLossLimit
   ) {
     return true;
   }
   return (
     settings.trailingDrawdown !== null &&
     settings.trailingDrawdownMode === 'intraday' &&
-    s.intradayPeak - worst >= settings.trailingDrawdown
+    money(intradayPeakAtBar(settings, s, bar) - worst) >= settings.trailingDrawdown
   );
 }
 
@@ -576,8 +572,8 @@ function fillOptions(settings: SessionSettings, s: SessionState, bar: Bar) {
 function afterFills(settings: SessionSettings, s: SessionState, bar: Bar): SessionState {
   s = noteDayWorst(settings, s, bar);
   if (settings.trailingDrawdownMode === 'intraday') {
-    const fav = equityAtPrice(settings, s, favourableMarkPrice(s, bar));
-    if (fav > s.intradayPeak) s = { ...s, intradayPeak: fav };
+    const peak = intradayPeakAtBar(settings, s, bar);
+    if (peak > s.intradayPeak) s = { ...s, intradayPeak: peak };
   }
   return applyRules(settings, s, bar);
 }
@@ -614,7 +610,6 @@ function applyPracticeClose(
   practiceBar: Bar,
   startIndex: number,
 ): SessionState {
-  s = rollTradingDay(settings, s, practiceBar.time);
   s = markEquity(settings, {
     ...s,
     trading: processBar(
@@ -671,7 +666,11 @@ export function stepSession(
     // Dual-cursor: advance display cursor; fill only when the practice bar closes.
     s = { ...s, cursor, trading: { ...s.trading, lastClose: bar.close } };
     const closed = closedPracticeBar(bars, cursor, practiceTf, aggOpts);
-    if (closed) s = applyPracticeClose(settings, s, costs, closed.bar, closed.startIndex);
+    if (closed) {
+      // lastClose already follows forming prints. Roll from the previous completed bucket.
+      s = rollTradingDay(settings, s, closed.bar.time, bars[closed.startIndex - 1]?.close);
+      s = applyPracticeClose(settings, s, costs, closed.bar, closed.startIndex);
+    }
   }
   if (atEnd(bars, s)) s = endOfData(s);
   return { state: s, revealed };

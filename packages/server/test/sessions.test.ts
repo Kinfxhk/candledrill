@@ -273,7 +273,7 @@ describe('export API', () => {
           datasetId: ds.id,
           name: 'Export me',
           startTime: ds.firstTime + 3600,
-          settings: SETTINGS,
+          settings: { ...SETTINGS, trailingDrawdownMode: 'intraday' },
         },
       })
     ).json();
@@ -301,6 +301,7 @@ describe('export API', () => {
     expect(html.body).toContain('not investment advice');
     expect(html.body).toContain('(synthetic data)');
     expect(html.body).toContain('fill model v4');
+    expect(html.body).toContain('<th>lossRuleBasis</th><td>intraday-high-low</td>');
     expect(html.body).toContain('net-after-exit-costs');
     expect(html.body).toContain('Check your data licence before sharing');
 

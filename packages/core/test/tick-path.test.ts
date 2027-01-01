@@ -84,14 +84,14 @@ describe('tick path', () => {
     expect(Math.min(...ticks.map((t) => t.price))).toBe(98);
   });
 
-  it('keeps the last tick inside the bar so the trading day does not roll one tick early', () => {
+  it.each([1, 60])('keeps the last tick of a %is bar inside its trading day', (seconds) => {
     const boundary = 86_400;
-    const pinned: Bar = { time: boundary - 60, open: 10, high: 11, low: 9, close: 10, volume: 1 };
+    const pinned = { ...bar, time: boundary - seconds };
     const ticks = generateTickPath({
       bar: pinned,
       seed: 1,
       barIndex: 0,
-      timeframeSeconds: 60,
+      timeframeSeconds: seconds,
       ticksPerBar: 4,
     });
     const clock = {
@@ -109,8 +109,9 @@ describe('tick path', () => {
       dayStartMinutes: 0,
       anchorMinutes: 0,
     };
-    expect(ticks.at(-1)!.time).toBe(pinned.time + 59);
+    expect(ticks.at(-1)!.time).toBeLessThan(boundary);
+    expect(ticks.at(-1)!.time).toBeGreaterThan(pinned.time);
     expect(dayKeyOf(ticks.at(-1)!.time, clock)).toBe(dayKeyOf(pinned.time, clock));
-    expect(dayKeyOf(pinned.time + 60, clock)).not.toBe(dayKeyOf(pinned.time, clock));
+    expect(dayKeyOf(boundary, clock)).not.toBe(dayKeyOf(pinned.time, clock));
   });
 });

@@ -183,7 +183,7 @@ export class OrderError extends Error {}
 
 export const MAX_ORDER_QTY = 10_000;
 
-const money = (v: number) => Math.round(v * 1e8) / 1e8;
+export const money = (v: number) => Math.round(v * 1e8) / 1e8;
 
 export function roundToTick(price: number, tickSize: number): number {
   const ticks = Math.round(price / tickSize);

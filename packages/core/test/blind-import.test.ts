@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import {
   BLIND_MIN_WEEKS,
+  MAX_ORDER_QTY,
   WEEK_SECONDS,
   blindIssues,
   applyFill,
@@ -323,10 +324,50 @@ describe('session file import checks', () => {
     expect(checkSessionState(bars, SETTINGS, base)).toEqual([]);
   });
 
+  it.each(['flatten', 'rule'])('accepts a %s closing several valid entries at once', (exit) => {
+    const series = [0, 60, 120].map((time) => ({
+      time,
+      open: 100,
+      high: 100,
+      low: 100,
+      close: 100,
+      volume: 1,
+    }));
+    const settings = {
+      ...SETTINGS,
+      trailingDrawdown: null,
+      dailyLossLimit: exit === 'rule' ? 1 : null,
+    };
+    let s = createSession(series, settings, 60);
+    for (const qty of [MAX_ORDER_QTY, 1]) {
+      s = sessionPlaceOrder(series, settings, s, { side: 'buy', type: 'market', qty });
+    }
+    s = stepSession(series, settings, s).state;
+    if (exit === 'flatten') {
+      s = sessionFlatten(series, s);
+      expect(checkSessionState(series, settings, s)).toEqual([]);
+      s = stepSession(series, settings, s).state;
+    }
+    expect(s.trading.fills.at(-1)).toMatchObject({ role: exit, qty: MAX_ORDER_QTY + 1 });
+    expect(checkSessionState(series, settings, s)).toEqual([]);
+  });
+
+  it.each([{ id: 'one' }, { rMultiple: 'bad' }, { entryPrice: 1 }])(
+    'rejects a malformed closed trade %o',
+    (change) => {
+      const s = stepSession(bars, SETTINGS, sessionFlatten(bars, base)).state;
+      expect(s.trading.trades).toHaveLength(1);
+      const trading = { ...s.trading, trades: [{ ...s.trading.trades[0], ...change }] };
+      expect(checkSessionState(bars, SETTINGS, { ...s, trading }).length).toBeGreaterThan(0);
+    },
+  );
+
   const cases: [string, (s: Loose) => void][] = [
     ['fabricated realized profit', (s) => (s.trading.realizedPnl += 1)],
     ['wrong last close', (s) => (s.trading.lastClose += 1)],
     ['wrong average entry', (s) => (s.trading.position.avgPrice += 1)],
+    ['invalid daily worst equity', (s) => (s.dayWorstEquity = 'unknown')],
+    ['reused next order id', (s) => (s.trading.nextId = s.trading.orders[0].id)],
     ['fabricated open-trade gross profit', (s) => (s.trading.openTrade.grossPnl += 1)],
     [
       'commission and total changed together',

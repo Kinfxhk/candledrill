@@ -268,6 +268,14 @@ describe('tick rules', () => {
     expect(s.eodPeak).toBe(10_000);
   });
 
+  it('breaches at the exact decimal drawdown threshold', () => {
+    const settings = { ...BASE, tickSize: 0.01, pointValue: 1, trailingDrawdown: 0.05 };
+    const s = buyMarket(createTickSim(settings, 100, T0), settings, settings);
+    const result = stepTick(s, tick(1, 99.95), settings, settings);
+    expect(result.status).toBe('breached');
+    expect(result.trading.realizedPnl).toBe(-0.05);
+  });
+
   it('ratchets the intraday peak on a favourable tick, then breaches on a later adverse tick', () => {
     const settings = { ...BASE, trailingDrawdown: 150, trailingDrawdownMode: 'intraday' as const };
     let s = buyMarket(createTickSim(settings, 100, T0), settings);

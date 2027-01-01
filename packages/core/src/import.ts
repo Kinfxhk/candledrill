@@ -355,7 +355,13 @@ export function checkSessionState(
     out.push('state.status: invalid');
   if (state.statusReason !== null && !isStr(state.statusReason))
     out.push('state.statusReason: invalid');
-  for (const k of ['equityPeak', 'maxDrawdown', 'maxDrawdownPct', 'dayStartEquity'] as const)
+  for (const k of [
+    'equityPeak',
+    'maxDrawdown',
+    'maxDrawdownPct',
+    'dayStartEquity',
+    'dayWorstEquity',
+  ] as const)
     if (state[k] !== undefined && !isNum(state[k])) out.push(`state.${k}: invalid`);
   if (state.version === 2) {
     for (const k of ['eodPeak', 'intradayPeak'] as const)
@@ -402,10 +408,12 @@ export function checkSessionState(
 
   const orders = tr.orders as unknown[];
   const orderIds = new Set<number>();
+  const nextId = tr.nextId as number;
   orders.forEach((o, i) => {
     const p = `order ${i + 1}`;
     if (!isObj(o)) return void out.push(`${p}: invalid`);
-    if (!isInt(o.id) || o.id < 1 || orderIds.has(o.id)) out.push(`${p}: id invalid or repeated`);
+    if (!isInt(o.id) || o.id < 1 || o.id >= nextId || orderIds.has(o.id))
+      out.push(`${p}: id invalid or repeated`);
     else orderIds.add(o.id);
     if (!oneOf(o.side, ['buy', 'sell'] as const)) out.push(`${p}: side invalid`);
     if (!oneOf(o.type, ['market', 'limit', 'stop'] as const)) out.push(`${p}: type invalid`);
@@ -413,7 +421,9 @@ export function checkSessionState(
       out.push(`${p}: role invalid`);
     if (!oneOf(o.status, ['working', 'filled', 'cancelled'] as const))
       out.push(`${p}: status invalid`);
-    if (!isInt(o.qty) || o.qty < 1 || o.qty > MAX_ORDER_QTY) out.push(`${p}: qty invalid`);
+    // A generated flatten covers the whole position, which can span multiple entries.
+    if (!isInt(o.qty) || o.qty < 1 || (o.qty > MAX_ORDER_QTY && o.role !== 'flatten'))
+      out.push(`${p}: qty invalid`);
     if (!isInt(o.placedIndex) || o.placedIndex < 0 || o.placedIndex > cursor)
       out.push(`${p}: placed after the cursor`);
     for (const k of ['price', 'stopLoss', 'takeProfit', 'fillPrice'] as const)
@@ -429,13 +439,19 @@ export function checkSessionState(
   fills.forEach((f, i) => {
     const p = `fill ${i + 1}`;
     if (!isObj(f)) return void out.push(`${p}: invalid`);
-    if (!isInt(f.id) || fillIds.has(f.id)) out.push(`${p}: id invalid or repeated`);
+    if (!isInt(f.id) || f.id < 1 || f.id >= nextId || fillIds.has(f.id))
+      out.push(`${p}: id invalid or repeated`);
     else fillIds.add(f.id);
     if (!isInt(f.orderId) || f.orderId < 0) out.push(`${p}: orderId invalid`);
     if (!oneOf(f.side, ['buy', 'sell'] as const)) out.push(`${p}: side invalid`);
     if (!oneOf(f.role, ['entry', 'stop-loss', 'take-profit', 'flatten', 'rule'] as const))
       out.push(`${p}: role invalid`);
-    if (!isInt(f.qty) || f.qty < 1 || f.qty > MAX_ORDER_QTY) out.push(`${p}: qty invalid`);
+    const closesPosition =
+      (f.role === 'flatten' || f.role === 'rule') &&
+      f.qty === Math.abs(net) &&
+      f.side === (net > 0 ? 'sell' : 'buy');
+    if (!isInt(f.qty) || f.qty < 1 || (f.qty > MAX_ORDER_QTY && !closesPosition))
+      out.push(`${p}: qty invalid`);
     if (!isNum(f.commission) || f.commission < 0) out.push(`${p}: commission invalid`);
     else commission += f.commission;
     if (isInt(f.qty)) net += f.side === 'buy' ? f.qty : -f.qty;
@@ -451,6 +467,8 @@ export function checkSessionState(
   trades.forEach((t, i) => {
     const p = `trade ${i + 1}`;
     if (!isObj(t)) return void out.push(`${p}: invalid`);
+    if (t.id !== i + 1) out.push(`${p}: invalid trade id`);
+    if (t.rMultiple !== null && !isNum(t.rMultiple)) out.push(`${p}: invalid R-multiple`);
     if (!oneOf(t.side, ['long', 'short'] as const)) out.push(`${p}: side invalid`);
     if (!isInt(t.qty) || t.qty < 1) out.push(`${p}: qty invalid`);
     if (
@@ -514,8 +532,13 @@ export function checkSessionState(
         const actual = trades[closedCount++] as Obj | undefined;
         if (
           !actual ||
-          ['grossPnl', 'commission', 'netPnl'].some(
-            (k) => !sameMoney(actual[k], closed[k as 'grossPnl' | 'commission' | 'netPnl']),
+          actual.side !== closed.side ||
+          actual.qty !== closed.qty ||
+          actual.openTime !== closed.openTime ||
+          actual.closeTime !== closed.closeTime ||
+          actual.exitReason !== closed.exitReason ||
+          (['entryPrice', 'exitPrice', 'grossPnl', 'commission', 'netPnl'] as const).some(
+            (k) => !sameMoney(actual[k], closed[k]),
           )
         )
           out.push('trade accounting does not match the fills');

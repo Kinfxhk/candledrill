@@ -10,6 +10,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import {
   BLIND_SYMBOL,
   groupTrades,
+  journalAfterRestore,
   journalEntryBlank,
   journalIssues,
   prepareJournalEntry,
@@ -91,15 +92,27 @@ export function barsFingerprint(bars: readonly Bar[]): string {
 }
 
 /** True while a blind session is running: its period and prices must stay hidden. */
-export function isBlindHidden(settings: StoredSettings, state: SessionState): boolean {
-  return settings.blind !== undefined && !settings.blind.revealed && state.status !== 'finished';
+export function isBlindHidden(
+  settings: StoredSettings,
+  state: SessionState,
+  barCount: number,
+): boolean {
+  // Passed and breached sessions keep their outcome when review reaches the last bar.
+  return settings.blind !== undefined && !settings.blind.revealed && state.cursor < barCount - 1;
+}
+
+function sessionsWithVisibility(db: Db) {
+  const counts = new Map(listDatasets(db).map((d) => [d.id, d.barCount]));
+  return listSessions<StoredSettings, SessionState>(db).map((row) => ({
+    ...row,
+    hidden: isBlindHidden(row.settings, row.state, counts.get(row.datasetId) ?? Infinity),
+  }));
 }
 
 /** Datasets that have a running, unrevealed blind session (their bars must not be served). */
 export function blindLockedDatasets(db: Db): Set<number> {
   const out = new Set<number>();
-  for (const r of listSessions<StoredSettings, SessionState>(db))
-    if (isBlindHidden(r.settings, r.state)) out.add(r.datasetId);
+  for (const r of sessionsWithVisibility(db)) if (r.hidden) out.add(r.datasetId);
   return out;
 }
 
@@ -254,7 +267,7 @@ export function sessionView(
   void _omit;
   const base = engineSettings(settings);
   const blind: PublicBlind | undefined = settings.blind
-    ? isBlindHidden(settings, state)
+    ? isBlindHidden(settings, state, bars.length)
       ? { revealed: false }
       : {
           revealed: true,
@@ -297,12 +310,12 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
     updateSessionState(db, row.id, state, now().toISOString());
 
   app.get('/api/sessions', async () => ({
-    sessions: listSessions<StoredSettings, SessionState>(db).map((r) => ({
+    sessions: sessionsWithVisibility(db).map((r) => ({
       id: r.id,
       datasetId: r.datasetId,
       name: r.name,
       status: r.state.status,
-      blind: r.settings.blind ? (isBlindHidden(r.settings, r.state) ? 'hidden' : 'revealed') : null,
+      blind: r.settings.blind ? (r.hidden ? 'hidden' : 'revealed') : null,
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,
     })),
@@ -480,7 +493,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
       const loaded = load(req.params.id, reply);
       if (!loaded) return reply;
       const { row, bars } = loaded;
-      if (isBlindHidden(row.settings, row.state))
+      if (isBlindHidden(row.settings, row.state, bars.length))
         return reply.code(423).send({ error: 'rewind is off in a blind session until you reveal' });
       const issues = checkSessionState(bars, row.settings, req.body.state);
       if (issues.length)
@@ -490,9 +503,21 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
         normalizeSettings(row.settings),
         req.body.state as SessionState,
       );
-      save(row, state);
+      const journal = journalAfterRestore(
+        row.journal,
+        row.state.trading.trades,
+        state.trading.trades,
+      );
+      db.transaction(() => {
+        const updatedAt = now().toISOString();
+        updateSessionState(db, row.id, state, updatedAt);
+        updateSessionJournal(db, row.id, journal, updatedAt);
+      })();
       const visible = visibleBars(bars, state.cursor);
-      return { ...sessionView(row, bars, state), bars: visible.slice(-MAX_HISTORY_BARS) };
+      return {
+        ...sessionView({ ...row, journal }, bars, state),
+        bars: visible.slice(-MAX_HISTORY_BARS),
+      };
     },
   );
 
@@ -656,6 +681,7 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionRouteDe
         trades: row.state.trading.trades,
         riskNotice: CANDLEDRILL_RISK_NOTICE_EN,
         fillModel: FILL_MODEL_NOTE,
+        policy: simulationPolicyFor(row.settings.trailingDrawdownMode),
       });
     },
   );

@@ -73,6 +73,25 @@ function browser(): (c: Call) => Promise<{ status: number; body: unknown }> {
   };
 }
 
+async function startPractice(call: ReturnType<typeof browser>) {
+  const { dataset } = (
+    await call(['POST', '/api/datasets/synthetic', { seed: 7, startDate: '2026-01-05', days: 1 }])
+  ).body as { dataset: { id: number; firstTime: number } };
+  const { session, state } = (
+    await call([
+      'POST',
+      '/api/sessions',
+      {
+        datasetId: dataset.id,
+        name: 'test',
+        startTime: dataset.firstTime + 600,
+        settings: SETTINGS,
+      },
+    ])
+  ).body as { session: { id: number }; state: { cursor: number } };
+  return { path: `/api/sessions/${session.id}`, cursor: state.cursor };
+}
+
 /** Fields that legitimately differ between the two stores. */
 function comparable(body: unknown): unknown {
   return JSON.parse(
@@ -83,6 +102,94 @@ function comparable(body: unknown): unknown {
 }
 
 describe('browser backend parity with the local server', () => {
+  it('preserves concurrent steps and drawings across IndexedDB connections', async () => {
+    const first = browser();
+    const second = browser();
+    const { path, cursor } = await startPractice(first);
+    const drawings = [{ kind: 'hline', id: 'line', price: 100 }];
+    const results = await Promise.all([
+      first(['POST', `${path}/step`, { count: 2 }]),
+      second(['PUT', `${path}/drawings`, { drawings }]),
+      first(['POST', `${path}/step`, { count: 3 }]),
+    ]);
+    expect(results.map((r) => r.status)).toEqual([200, 200, 200]);
+    expect((await second(['GET', path])).body).toMatchObject({
+      state: { cursor: cursor + 5 },
+      session: { drawings },
+    });
+  });
+
+  it.each(['browser', 'server'])(
+    'keeps notes only on trades retained by a %s rewind',
+    async (mode) => {
+      const call = mode === 'browser' ? browser() : await server();
+      const { path } = await startPractice(call);
+      const trade = async (id: number) => {
+        await call(['POST', `${path}/orders`, { side: 'buy', type: 'market', qty: 1 }]);
+        await call(['POST', `${path}/step`, {}]);
+        await call(['POST', `${path}/flatten`, {}]);
+        const result = await call(['POST', `${path}/step`, {}]);
+        const entry = { tags: [], note: `Trade ${id}` };
+        expect((await call(['PUT', `${path}/journal/${id}`, entry])).status).toBe(200);
+        return (result.body as { state: unknown }).state;
+      };
+      const state = await trade(1);
+      await trade(2);
+      const restored = await call(['PUT', `${path}/state`, { state }]);
+      expect(restored.status).toBe(200);
+      const journal = { '1': { tags: [], note: 'Trade 1' } };
+      expect((await call(['GET', `${path}/journal`])).body).toHaveProperty('journal', journal);
+      expect(restored.body).toHaveProperty('session.journal', journal);
+    },
+  );
+
+  it('reports the actual drawdown basis in browser HTML exports', async () => {
+    const { path } = await startPractice(browser());
+    const result = await newBackend().handle('GET', `${path}/export/report.html`, undefined);
+    expect(result.download?.text).toContain('<th>lossRuleBasis</th><td>end-of-day</td>');
+  });
+
+  it.each(['browser', 'server'])(
+    'keeps a breached %s session blind only until its last bar',
+    async (mode) => {
+      const call = mode === 'browser' ? browser() : await server();
+      const { dataset } = (
+        await call([
+          'POST',
+          '/api/datasets/synthetic',
+          { seed: 7, startDate: '2026-01-05', days: 1 },
+        ])
+      ).body as { dataset: { id: number } };
+      const settings = {
+        ...SETTINGS,
+        pointValue: 0.01,
+        dailyLossLimit: 1,
+        commissionPerContract: 100,
+      };
+      const { session } = (
+        await call([
+          'POST',
+          '/api/sessions',
+          { datasetId: dataset.id, name: 'blind', blind: true, settings },
+        ])
+      ).body as { session: { id: number } };
+      const path = `/api/sessions/${session.id}`;
+      const preview = `/api/datasets/${dataset.id}/bars?limit=1`;
+      await call(['POST', `${path}/orders`, { side: 'buy', type: 'market', qty: 1 }]);
+      const first = await call(['POST', `${path}/step`, { count: 1 }]);
+      expect(first.body).toHaveProperty('state.status', 'breached');
+      expect((await call(['GET', preview])).status).toBe(423);
+      const end = await call(['POST', `${path}/step`, { count: 5000 }]);
+      expect(end.body).toHaveProperty('state.status', 'breached');
+      expect(end.body).toHaveProperty('session.settings.blind.revealed', true);
+      expect((await call(['GET', '/api/sessions'])).body).toHaveProperty(
+        'sessions.0.blind',
+        'revealed',
+      );
+      expect((await call(['GET', preview])).status).toBe(200);
+    },
+  );
+
   it('replays the same practice session to the same state', async () => {
     const s = await server();
     const b = browser();

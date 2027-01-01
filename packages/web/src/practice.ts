@@ -743,6 +743,7 @@ export class PracticeView {
       this.resetPane(this.panes[1]!);
     } else {
       const p = this.panes.pop()!;
+      this.indicatorPanels.pop()?.close();
       const palette = this.palettes.pop();
       palette?.destroy();
       p.chart.destroy();
@@ -1049,6 +1050,8 @@ export class PracticeView {
   }
 
   private resetPane(p: ChartPane): void {
+    // The rebuilt aggregator includes every committed bar, even those awaiting a paint.
+    this.flushPresent();
     p.chart.setBarSeconds(p.tf);
     p.chart.setIndicators(this.indicatorConfig, this.aggOpts());
     p.agg = new BarAggregator(p.tf, this.aggOpts());
@@ -1393,7 +1396,7 @@ export class PracticeView {
     if (!this.meta || this.inFlight) return false;
     this.exitLiveSim();
     const generation = this.generation;
-    this.cancelPresent();
+    this.flushPresent();
     this.pause();
     this.inFlight = true;
     try {
@@ -1415,9 +1418,10 @@ export class PracticeView {
 
   async rewind(): Promise<void> {
     if (this.blindHidden) return toast(t('v1.rewindBlind'));
-    const prev = this.undo.pop();
+    const undo = this.undo;
+    const prev = undo.pop();
     if (!prev) return toast(t('v1.rewindNone'));
-    if (!(await this.restore(prev))) this.undo.push(prev);
+    if (!(await this.restore(prev))) undo.push(prev);
   }
 
   /** Hide the latest practice bar and put the book back to the state that left it. */
@@ -1482,11 +1486,14 @@ export class PracticeView {
       before.cursor < after.cursor;
     if (aligned) {
       const frames = practiceFrames(this.bars, this.meta.settings, before, after.cursor);
-      const last = frames.at(-1);
+      // Local replay reaches the end of the visible prefix even when the dataset
+      // continues. Keep only intermediate frames and use the server's last state.
+      const last = frames.pop();
       if (
         last &&
         last.cursor === after.cursor &&
-        last.status === after.status &&
+        (last.status === after.status ||
+          (last.status === 'finished' && after.status === 'active')) &&
         last.trading.nextId === after.trading.nextId &&
         last.trading.fills.length === after.trading.fills.length
       ) {
@@ -1900,8 +1907,9 @@ export class PracticeView {
           t('v1.checkpointRestore'),
         );
         go.addEventListener('click', async () => {
-          if (this.state) this.undo.push(this.state);
-          if (!(await this.restore(cp.state))) this.undo.pop();
+          const undo = this.undo;
+          if (this.state) undo.push(this.state);
+          if (!(await this.restore(cp.state))) undo.pop();
         });
         const del = el(
           'button',
@@ -2240,7 +2248,7 @@ export class PracticeView {
         await this.manageStop(false);
       }
       if (generation !== this.generation) return;
-      if (r.state.status === 'finished') this.pause();
+      if (r.state.status === 'finished' || r.revealed.length === 0) this.pause();
     } catch (err) {
       if (generation !== this.generation) return;
       this.pause();
@@ -2311,7 +2319,7 @@ export class PracticeView {
     finish?.();
   }
 
-  /** Drop a forming paint without finishing it (close and rewind rebuild the charts). */
+  /** Drop a forming paint when closing the session. */
   private cancelPresent(): void {
     if (this.presentTimer !== undefined) clearTimeout(this.presentTimer);
     this.presentTimer = undefined;
@@ -2329,14 +2337,13 @@ export class PracticeView {
       this.meta.settings.utcOffsetMinutes,
     );
     if (!Number.isFinite(time)) return;
+    this.flushPresent();
     // A time at or before the cursor replays from that bar (future hidden).
     if (this.state && time <= this.cursorTime) {
-      this.cancelPresent();
       const tf = this.meta.settings.practiceTimeframeSeconds ?? this.baseTf;
       await this.replayFromBar(time, tf);
       return;
     }
-    this.flushPresent();
     const before = this.state;
     this.pause();
     this.inFlight = true;
@@ -2539,10 +2546,12 @@ export class PracticeView {
       this.render();
       return;
     }
+    if (this.inFlight) return toast(t('pr.busy'));
     if (this.blindHidden || !this.state || !this.meta) {
       toast(t('sim.unavailable'));
       return;
     }
+    this.flushPresent();
     this.replaySnapshot = structuredClone(this.state);
     this.replayCursor = this.cursorTime;
     this.sim = new LiveSim(
@@ -2564,6 +2573,7 @@ export class PracticeView {
     this.liveSim = false;
     this.sim?.bars.splice(0);
     this.sim = null;
+    this.inFlight = false;
     this.simBuffer = [];
     this.priorLive.clear();
     if (this.replaySnapshot) {
@@ -2591,7 +2601,7 @@ export class PracticeView {
     this.renderPlay();
   }
 
-  private async fetchSimBar(): Promise<Bar | null> {
+  private async fetchSimBar(sim: LiveSim): Promise<Bar | null> {
     if (!this.meta) return null;
     const revealedUntil = this.bars.at(-1)?.time ?? this.cursorTime;
     const blind = this.meta.settings.blind;
@@ -2605,7 +2615,7 @@ export class PracticeView {
         simBarQueryFrom(this.simFrom, blind),
         SIM_BAR_PREFETCH,
       );
-      if (!r.bars.length) return null;
+      if (this.sim !== sim || !r.bars.length) return null;
       const bars = alignFetchedSimBars(r.bars, blind, this.meta.settings.tickSize);
       this.simFrom = bars[bars.length - 1]!.time + 1;
       const fresh = bars.filter((b) => b.time > revealedUntil);
@@ -2645,7 +2655,11 @@ export class PracticeView {
 
   private paintLiveBar(source: Bar, commit: boolean): void {
     if (!this.meta) return;
-    for (const p of this.panes) this.paintLiveBarOnPane(p, source, commit);
+    // Panes with the same timeframe share priorLive. Advance it only on the last paint.
+    for (const p of this.panes) {
+      const last = this.panes.findLast((other) => other.tf === p.tf);
+      this.paintLiveBarOnPane(p, source, commit && p === last);
+    }
   }
 
   private syncLive(paint: boolean): void {
@@ -2662,41 +2676,41 @@ export class PracticeView {
 
   private async advanceLive(n: number): Promise<void> {
     if (!this.sim || !this.meta || this.inFlight || n < 1) return;
-    const generation = this.generation;
+    const sim = this.sim;
     this.inFlight = true;
     try {
       let left = n;
-      while (left > 0 && this.sim && generation === this.generation) {
-        if (this.sim.idle) {
-          const bar = await this.fetchSimBar();
-          if (generation !== this.generation) return;
+      while (left > 0 && this.sim === sim) {
+        if (sim.idle) {
+          const bar = await this.fetchSimBar(sim);
+          if (this.sim !== sim) return;
           if (!bar) {
             this.pause();
             toast(t('sim.ended'));
             return;
           }
-          this.sim.loadBar(bar, this.baseTf, this.meta.settings.tickSize);
+          sim.loadBar(bar, this.baseTf, this.meta.settings.tickSize);
         }
-        const completed = this.sim.step(this.engineSettings());
+        const completed = sim.step(this.engineSettings());
         left--;
         if (completed) this.paintLiveBar(completed, true);
-        this.state = this.sim.state;
-        if (this.sim.lastTime !== undefined) this.cursorTime = this.sim.lastTime;
-        if (this.sim.state.status !== 'active') {
+        this.state = sim.state;
+        if (sim.lastTime !== undefined) this.cursorTime = sim.lastTime;
+        if (sim.state.status !== 'active') {
           this.pause();
           this.syncLive(true);
           return;
         }
         if (completed) await this.manageStop();
       }
-      this.syncLive(true);
+      if (this.sim === sim) this.syncLive(true);
     } catch (err) {
-      if (generation !== this.generation) return;
+      if (this.sim !== sim) return;
       this.pause();
       if (err instanceof ApiError && err.status === 423) toast(t('sim.unavailable'));
       else toast((err as Error).message, 'error');
     } finally {
-      if (generation === this.generation) this.inFlight = false;
+      if (this.sim === sim) this.inFlight = false;
     }
   }
 

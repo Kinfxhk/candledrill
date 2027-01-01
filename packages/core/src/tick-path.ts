@@ -120,7 +120,9 @@ export function generateTickPath(input: TickPathInput): Tick[] {
   const times = (n: number): number[] => {
     // The next bar opens at bar.time + tf. Stamp the close one second earlier so a
     // tick on the boundary does not roll the trading day before that bar exists.
-    const end = bar.time + Math.max(1, tf - 1);
+    // A one-second source has no interior whole second. Keep fractional ticks inside it.
+    if (tf <= 1) return Array.from({ length: n }, (_, i) => bar.time + (tf * i) / n);
+    const end = bar.time + tf - 1;
     return Array.from({ length: n }, (_, i) =>
       i === n - 1 ? end : Math.min(end, bar.time + (tf * i) / (n - 1)),
     );
