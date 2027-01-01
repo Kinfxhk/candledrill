@@ -8,6 +8,7 @@
 // happened before the entry or after the exit. They are an upper bound, never an under-count.
 
 import type { Bar } from './types.js';
+import { bucketStart, type AggregateOptions } from './aggregate.js';
 import type { Trade } from './orders.js';
 import type { SessionSettings } from './session.js';
 
@@ -191,6 +192,24 @@ export function journalIssues(j: unknown, trades: readonly Trade[]): string[] {
   return out;
 }
 
+/** Restoring a checkpoint can remove trades or reuse their ids for different trades. */
+export function journalAfterRestore(
+  journal: Journal,
+  before: readonly Trade[],
+  after: readonly Trade[],
+): Record<string, JournalEntry> {
+  const retained: Record<string, JournalEntry> = {};
+  for (const [id, entry] of Object.entries(journal)) {
+    // Trade ids are one-based positions in the ledger.
+    const old = before[Number(id) - 1];
+    const restored = after[Number(id) - 1];
+    if (!old || !restored) continue;
+    const keys = Object.keys(old) as (keyof Trade)[];
+    if (keys.every((key) => old[key] === restored[key])) retained[id] = entry;
+  }
+  return retained;
+}
+
 export interface Excursion {
   readonly tradeId: number;
   /** Worst move against the trade from its average entry, in ticks (>= 0). */
@@ -219,20 +238,24 @@ const round6 = (v: number) => Math.round(v * 1e6) / 1e6;
 export function tradeExcursions(
   bars: readonly Bar[],
   trades: readonly Trade[],
-  settings: Pick<SessionSettings, 'tickSize' | 'pointValue'>,
+  settings: Pick<SessionSettings, 'tickSize' | 'pointValue' | 'practiceTimeframeSeconds'> &
+    AggregateOptions,
 ): Excursion[] {
+  const tf = settings.practiceTimeframeSeconds;
   return trades.map((t) => {
     let hi = -Infinity;
     let lo = Infinity;
     let n = 0;
-    for (
-      let i = lowerBound(bars, t.openTime);
-      i < bars.length && bars[i]!.time <= t.closeTime;
-      i++
-    ) {
-      hi = Math.max(hi, bars[i]!.high);
-      lo = Math.min(lo, bars[i]!.low);
-      n++;
+    // Fill times identify the opening instant of each practice candle, including the exit.
+    let previous: number | undefined;
+    for (let i = lowerBound(bars, t.openTime); i < bars.length; i++) {
+      const b = bars[i]!;
+      const time = tf ? bucketStart(b.time, tf, settings) : b.time;
+      if (time > t.closeTime) break;
+      hi = Math.max(hi, b.high);
+      lo = Math.min(lo, b.low);
+      if (time !== previous) n++;
+      previous = time;
     }
     if (n === 0)
       return { tradeId: t.id, maeTicks: 0, mfeTicks: 0, maeR: null, mfeR: null, bars: 0 };

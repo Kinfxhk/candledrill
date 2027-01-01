@@ -280,6 +280,7 @@ export {
   prepareJournalEntry,
   journalEntryIssues,
   journalIssues,
+  journalAfterRestore,
   tradeExcursions,
   groupTrades,
   type Journal,

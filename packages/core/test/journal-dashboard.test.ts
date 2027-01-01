@@ -13,6 +13,7 @@ import {
   MAX_JOURNAL_LABEL,
   normalizeJournalEntry,
   performanceStats,
+  tradeExcursions,
   type Journal,
   type Trade,
 } from '../src/index.js';
@@ -94,6 +95,24 @@ describe('journal entry fields', () => {
     expect(
       journalEntryBlank(normalizeJournalEntry({ tags: [], note: '', planFollowed: false })),
     ).toBe(false);
+  });
+});
+
+it('counts practice candles and includes the entire exit candle in MAE and MFE', () => {
+  const bars = [100, 101, 100, 100, 98, 104, 150].map((price, i) => ({
+    time: i * 20,
+    open: price,
+    high: price,
+    low: price,
+    close: price,
+    volume: 1,
+  }));
+  const t = trade(1, 0, { openTime: 0, closeTime: 60 });
+  const settings = { tickSize: 1, pointValue: 1, practiceTimeframeSeconds: 60 };
+  expect(tradeExcursions(bars, [t], settings)[0]).toMatchObject({
+    bars: 2,
+    maeTicks: 2,
+    mfeTicks: 4,
   });
 });
 

@@ -23,6 +23,7 @@ import {
   generateSyntheticBars,
   groupTrades,
   importCsv,
+  journalAfterRestore,
   journalEntryBlank,
   journalIssues,
   prepareJournalEntry,
@@ -177,11 +178,13 @@ class Store {
     await done(tx);
     return { ...rec, id };
   }
-  async bars(id: number): Promise<Bar[]> {
+  async sessionTransaction(mode: IDBTransactionMode): Promise<IDBTransaction> {
     const db = await this.db();
-    return (
-      (await req(db.transaction('bars').objectStore('bars').get(id) as IDBRequest<Bar[]>)) ?? []
-    );
+    return db.transaction(['sessions', 'bars'], mode);
+  }
+  async bars(id: number, tx?: IDBTransaction): Promise<Bar[]> {
+    const scope = tx ?? (await this.db()).transaction('bars');
+    return (await req(scope.objectStore('bars').get(id) as IDBRequest<Bar[]>)) ?? [];
   }
   async deleteDataset(id: number): Promise<boolean> {
     const db = await this.db();
@@ -249,8 +252,8 @@ async function barsFingerprint(bars: readonly Bar[]): Promise<string> {
   return [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, '0')).join('');
 }
 
-function isBlindHidden(settings: StoredSettings, state: SessionState): boolean {
-  return settings.blind !== undefined && !settings.blind.revealed && state.status !== 'finished';
+function isBlindHidden(settings: StoredSettings, state: SessionState, barCount: number): boolean {
+  return settings.blind !== undefined && !settings.blind.revealed && state.cursor < barCount - 1;
 }
 function engineSettings(s: StoredSettings): SessionSettings {
   const { blind: _b, ...rest } = s;
@@ -287,7 +290,7 @@ function sessionView(row: SessionRecord, bars: readonly Bar[], state: SessionSta
   void _omit;
   const base = engineSettings(settings);
   const blind = settings.blind
-    ? isBlindHidden(settings, state)
+    ? isBlindHidden(settings, state, bars.length)
       ? { revealed: false }
       : {
           revealed: true,
@@ -451,20 +454,25 @@ export class LocalBackend {
     return this.store.close();
   }
 
-  private async realBars(id: number): Promise<Bar[]> {
+  private async realBars(id: number, tx?: IDBTransaction): Promise<Bar[]> {
     let b = this.barCache.get(id);
     if (!b) {
-      b = await this.store.bars(id);
+      b = await this.store.bars(id, tx);
       this.barCache.set(id, b);
       while (this.barCache.size > 4) this.barCache.delete(this.barCache.keys().next().value!);
     }
     return b;
   }
-  private async disguised(id: number, blind: BlindInfo, tick: number): Promise<Bar[]> {
+  private async disguised(
+    id: number,
+    blind: BlindInfo,
+    tick: number,
+    tx?: IDBTransaction,
+  ): Promise<Bar[]> {
     const key = `${id}:${blind.timeShift}:${blind.priceOffset}:${tick}`;
     let b = this.blindCache.get(key);
     if (!b) {
-      b = disguiseBars(await this.realBars(id), blind, tick);
+      b = disguiseBars(await this.realBars(id, tx), blind, tick);
       this.blindCache.set(key, b);
       while (this.blindCache.size > 4) this.blindCache.delete(this.blindCache.keys().next().value!);
     }
@@ -485,12 +493,17 @@ export class LocalBackend {
       if (k.startsWith(`${id}:`)) this.blindCache.delete(k);
   }
 
-  private async load(id: number): Promise<{ row: SessionRecord; bars: Bar[] }> {
-    const row = await this.store.get<SessionRecord>('sessions', id);
+  // A write must load and replace the session in the same transaction, including
+  // any cold-cache bar read. Otherwise overlapping edits can overwrite a newer ledger.
+  private async load(id: number, mode: IDBTransactionMode = 'readonly') {
+    const tx = await this.store.sessionTransaction(mode);
+    const row = await req(
+      tx.objectStore('sessions').get(id) as IDBRequest<SessionRecord | undefined>,
+    );
     if (!row) return fail(404, 'session not found');
     const bars = row.settings.blind
-      ? await this.disguised(row.datasetId, row.settings.blind, row.settings.tickSize)
-      : await this.realBars(row.datasetId);
+      ? await this.disguised(row.datasetId, row.settings.blind, row.settings.tickSize, tx)
+      : await this.realBars(row.datasetId, tx);
     const settings = normalizeSettings(row.settings);
     return {
       row: {
@@ -499,17 +512,33 @@ export class LocalBackend {
         state: upgradeState(bars, settings, row.state),
       },
       bars,
+      tx,
     };
   }
-  private async save(row: SessionRecord, patch: Partial<SessionRecord>): Promise<SessionRecord> {
+  private async save(
+    tx: IDBTransaction,
+    row: SessionRecord,
+    patch: Partial<SessionRecord>,
+  ): Promise<SessionRecord> {
     const next = { ...row, ...patch, updatedAt: this.now().toISOString() };
-    await this.store.put('sessions', next);
+    tx.objectStore('sessions').put(next);
+    await done(tx);
     return next;
+  }
+  private async sessionsWithVisibility() {
+    const [datasets, sessions] = await Promise.all([
+      this.store.all<DatasetRecord>('datasets'),
+      this.store.all<SessionRecord>('sessions'),
+    ]);
+    const counts = new Map(datasets.map((d) => [d.id, d.barCount]));
+    return sessions.map((row) => ({
+      ...row,
+      hidden: isBlindHidden(row.settings, row.state, counts.get(row.datasetId) ?? Infinity),
+    }));
   }
   private async blindLocked(): Promise<Set<number>> {
     const out = new Set<number>();
-    for (const r of await this.store.all<SessionRecord>('sessions'))
-      if (isBlindHidden(r.settings, r.state)) out.add(r.datasetId);
+    for (const r of await this.sessionsWithVisibility()) if (r.hidden) out.add(r.datasetId);
     return out;
   }
 
@@ -740,7 +769,7 @@ export class LocalBackend {
 
     // ---------------------------------------------------------------- sessions
     if (method === 'GET' && p === '/api/sessions') {
-      const rows = (await this.store.all<SessionRecord>('sessions')).sort(
+      const rows = (await this.sessionsWithVisibility()).sort(
         (a, c) => c.updatedAt.localeCompare(a.updatedAt) || c.id - a.id,
       );
       return ok({
@@ -749,11 +778,7 @@ export class LocalBackend {
           datasetId: r.datasetId,
           name: r.name,
           status: r.state.status,
-          blind: r.settings.blind
-            ? isBlindHidden(r.settings, r.state)
-              ? 'hidden'
-              : 'revealed'
-            : null,
+          blind: r.settings.blind ? (r.hidden ? 'hidden' : 'revealed') : null,
           createdAt: r.createdAt,
           updatedAt: r.updatedAt,
         })),
@@ -780,18 +805,18 @@ export class LocalBackend {
         return { status: 204, body: undefined };
       }
       if (sub === '/step' && method === 'POST') {
-        const { row, bars } = await this.load(id);
+        const { row, bars, tx } = await this.load(id, 'readwrite');
         const count = b.count === undefined ? 1 : Number(b.count);
         if (!Number.isInteger(count) || count < 1 || count > 5000) fail(400, 'bad count');
         const r = stepSession(bars, row.settings, row.state, count);
-        await this.save(row, { state: r.state });
+        await this.save(tx, row, { state: r.state });
         return ok({ ...sessionView(row, bars, r.state), revealed: r.revealed });
       }
       if (sub === '/jump' && method === 'POST') {
-        const { row, bars } = await this.load(id);
+        const { row, bars, tx } = await this.load(id, 'readwrite');
         if (!Number.isInteger(b.time)) fail(400, 'bad time');
         const r = jumpSession(bars, row.settings, row.state, Number(b.time));
-        await this.save(row, { state: r.state });
+        await this.save(tx, row, { state: r.state });
         const revealed =
           r.revealed.length > MAX_HISTORY_BARS ? r.revealed.slice(-MAX_HISTORY_BARS) : r.revealed;
         return ok({
@@ -802,27 +827,32 @@ export class LocalBackend {
       }
       if (sub === '/state' && method === 'PUT') {
         // Rewind / checkpoints: restore an earlier engine state of this same session.
-        const { row, bars } = await this.load(id);
+        const { row, bars, tx } = await this.load(id, 'readwrite');
         const state = b.state as SessionState;
         if (!state || typeof state !== 'object') fail(400, 'state required');
-        if (isBlindHidden(row.settings, row.state))
+        if (isBlindHidden(row.settings, row.state, bars.length))
           fail(423, 'rewind is off in a blind session until you reveal');
         const issues = checkSessionState(bars, row.settings, state);
         if (issues.length) fail(400, 'state does not match this session', { issues });
         const next = upgradeState(bars, normalizeSettings(row.settings), state);
-        await this.save(row, { state: next });
+        const journal = journalAfterRestore(
+          row.journal,
+          row.state.trading.trades,
+          next.trading.trades,
+        );
+        const saved = await this.save(tx, row, { state: next, journal });
         const visible = visibleBars(bars, next.cursor);
-        return ok({ ...sessionView(row, bars, next), bars: visible.slice(-MAX_HISTORY_BARS) });
+        return ok({ ...sessionView(saved, bars), bars: visible.slice(-MAX_HISTORY_BARS) });
       }
       if (sub === '/orders' && method === 'POST') {
-        const { row, bars } = await this.load(id);
+        const { row, bars, tx } = await this.load(id, 'readwrite');
         const state = sessionPlaceOrder(bars, row.settings, row.state, b as never);
-        await this.save(row, { state });
+        await this.save(tx, row, { state });
         return ok(sessionView(row, bars, state));
       }
       if ((m = /^\/orders\/(\d+)$/.exec(sub))) {
         const orderId = Number(m[1]);
-        const { row, bars } = await this.load(id);
+        const { row, bars, tx } = await this.load(id, 'readwrite');
         let state: SessionState;
         if (method === 'DELETE') state = sessionCancelOrder(row.state, orderId);
         else if (method === 'PATCH')
@@ -834,20 +864,20 @@ export class LocalBackend {
             bars[row.state.cursor]!.time,
           );
         else return fail(405, 'method not allowed');
-        await this.save(row, { state });
+        await this.save(tx, row, { state });
         return ok(sessionView(row, bars, state));
       }
       if (sub === '/flatten' && method === 'POST') {
-        const { row, bars } = await this.load(id);
+        const { row, bars, tx } = await this.load(id, 'readwrite');
         const state = sessionFlatten(bars, row.state);
-        await this.save(row, { state });
+        await this.save(tx, row, { state });
         return ok(sessionView(row, bars, state));
       }
       if (sub === '/drawings' && method === 'PUT') {
-        const { row } = await this.load(id);
+        const { row, tx } = await this.load(id, 'readwrite');
         const bad = drawingProblem(b.drawings as unknown[]);
         if (bad) fail(400, bad);
-        await this.save(row, { drawings: b.drawings as unknown[] });
+        await this.save(tx, row, { drawings: b.drawings as unknown[] });
         return ok({ drawings: b.drawings });
       }
       if (sub === '/journal' && method === 'GET') {
@@ -862,24 +892,24 @@ export class LocalBackend {
       }
       if ((m = /^\/journal\/(\d+)$/.exec(sub)) && method === 'PUT') {
         const tradeId = Number(m[1]);
-        const { row } = await this.load(id);
+        const { row, tx } = await this.load(id, 'readwrite');
         if (!row.state.trading.trades.some((t) => t.id === tradeId)) fail(404, 'trade not found');
         const { entry, issues } = prepareJournalEntry(b);
         if (issues.length) fail(400, issues.join('; '));
         const journal = { ...row.journal };
         if (journalEntryBlank(entry)) delete journal[String(tradeId)];
         else journal[String(tradeId)] = entry;
-        await this.save(row, { journal });
+        await this.save(tx, row, { journal });
         return ok({ journal });
       }
       if (sub === '/reveal' && method === 'POST') {
-        const { row, bars } = await this.load(id);
+        const { row, bars, tx } = await this.load(id, 'readwrite');
         if (!row.settings.blind) fail(400, 'not a blind session');
         const settings: StoredSettings = {
           ...row.settings,
           blind: { ...row.settings.blind!, revealed: true },
         };
-        const saved = await this.save(row, { settings });
+        const saved = await this.save(tx, row, { settings });
         return ok(sessionView(saved, bars));
       }
       if (
@@ -1007,7 +1037,7 @@ export class LocalBackend {
   }
 
   private async exportFile(id: number, file: string): Promise<LocalReply> {
-    const { row } = await this.load(id);
+    const { row, bars } = await this.load(id);
     const dl = (filename: string, type: string, text: string): LocalReply => ({
       status: 200,
       body: undefined,
@@ -1035,10 +1065,11 @@ export class LocalBackend {
           trades: row.state.trading.trades,
           riskNotice: CANDLEDRILL_RISK_NOTICE_EN,
           fillModel: FILL_MODEL_NOTE,
+          policy: simulationPolicyFor(row.settings.trailingDrawdownMode),
         }),
       );
     }
-    if (isBlindHidden(row.settings, row.state))
+    if (isBlindHidden(row.settings, row.state, bars.length))
       fail(423, 'blind session file is withheld until you reveal');
     return dl(
       `candledrill-${row.id}-session.json`,
