@@ -9,6 +9,8 @@ describe('ticks', () => {
     expect(tickDecimals(0.25)).toBe(2);
     expect(tickDecimals(1)).toBe(0);
     expect(tickDecimals(0.00001)).toBe(5);
+    expect(tickDecimals(1e-10)).toBe(10);
+    expect(ticksToPrice(3, 1e-10)).toBe(3e-10);
     expect(() => tickDecimals(0)).toThrow(RangeError);
   });
 

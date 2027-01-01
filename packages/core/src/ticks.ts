@@ -5,7 +5,8 @@ export function tickDecimals(tickSize: number): number {
   assertTickSize(tickSize);
   for (let d = 0; d <= 10; d++) {
     const scaled = tickSize * 10 ** d;
-    if (Math.abs(scaled - Math.round(scaled)) < 1e-9) return d;
+    const nearest = Math.round(scaled);
+    if (nearest > 0 && Math.abs(scaled - nearest) < 1e-9) return d;
   }
   return 10;
 }
